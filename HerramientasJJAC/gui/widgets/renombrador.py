@@ -1,5 +1,5 @@
 # gui/widgets/renombrador.py
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit, QGroupBox, QLabel
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLineEdit, QGroupBox, QLabel
 from PySide6.QtCore import QThread, Qt
 from gui.common.componentes_comunes import crear_selector_carpeta, setup_logging_browser
 from logica.workers.renombrador_logic import RenombradorWorker
@@ -39,41 +39,51 @@ class RenombradorWidget(QWidget):
 
         # --- Grupo de Acciones --- #
         grupo_acciones = QGroupBox("Acciones de Renombrado")
-        layout_acciones = QHBoxLayout()
+        layout_acciones = QGridLayout()
+        layout_acciones.setSpacing(8)
         
-        self.boton_escolar = QPushButton("Escolar")
+        self.boton_activa = QPushButton("ACTIVA")
         self.boton_devolucion = QPushButton("Devolución")
         self.boton_glosa = QPushButton("Glosa")
         self.boton_sura_arl = QPushButton("SURA-ARL")
         self.boton_json = QPushButton("JSON")
         self.boton_json_cascada = QPushButton("JSON Cascada/Carpetas")
-        self.boton_validar_aeo = QPushButton("Validar AEO")
+        self.boton_validar_mundial = QPushButton("Validar Modo Mundial")
+        self.boton_cuv_nota_ajuste = QPushButton("CUV NotaAjuste")
 
         self.botones_modo = {
-            'escolar': self.boton_escolar,
+            'activa': self.boton_activa,
+            'escolar': self.boton_activa,
             'devolucion': self.boton_devolucion,
             'glosa': self.boton_glosa,
             'sura-arl': self.boton_sura_arl,
             'json': self.boton_json,
             'json_cascada': self.boton_json_cascada,
-            'validar_aeo': self.boton_validar_aeo,
+            'validar_mundial': self.boton_validar_mundial,
+            'cuv_nota_ajuste': self.boton_cuv_nota_ajuste,
         }
 
-        self.boton_escolar.clicked.connect(lambda: self.iniciar_proceso('escolar'))
+        self.boton_activa.clicked.connect(lambda: self.iniciar_proceso('activa'))
         self.boton_devolucion.clicked.connect(lambda: self.iniciar_proceso('devolucion'))
         self.boton_glosa.clicked.connect(lambda: self.iniciar_proceso('glosa'))
         self.boton_sura_arl.clicked.connect(lambda: self.iniciar_proceso('sura-arl'))
         self.boton_json.clicked.connect(lambda: self.iniciar_proceso('json'))
         self.boton_json_cascada.clicked.connect(lambda: self.iniciar_proceso('json_cascada'))
-        self.boton_validar_aeo.clicked.connect(lambda: self.iniciar_proceso('validar_aeo'))
+        self.boton_validar_mundial.clicked.connect(lambda: self.iniciar_proceso('validar_mundial'))
+        self.boton_cuv_nota_ajuste.clicked.connect(lambda: self.iniciar_proceso('cuv_nota_ajuste'))
 
-        layout_acciones.addWidget(self.boton_escolar)
-        layout_acciones.addWidget(self.boton_devolucion)
-        layout_acciones.addWidget(self.boton_glosa)
-        layout_acciones.addWidget(self.boton_sura_arl)
-        layout_acciones.addWidget(self.boton_json)
-        layout_acciones.addWidget(self.boton_json_cascada)
-        layout_acciones.addWidget(self.boton_validar_aeo)
+        # Fila 0
+        layout_acciones.addWidget(self.boton_activa, 0, 0)
+        layout_acciones.addWidget(self.boton_devolucion, 0, 1)
+        layout_acciones.addWidget(self.boton_glosa, 0, 2)
+        layout_acciones.addWidget(self.boton_sura_arl, 0, 3)
+
+        # Fila 1
+        layout_acciones.addWidget(self.boton_json, 1, 0)
+        layout_acciones.addWidget(self.boton_json_cascada, 1, 1)
+        layout_acciones.addWidget(self.boton_validar_mundial, 1, 2)
+        layout_acciones.addWidget(self.boton_cuv_nota_ajuste, 1, 3)
+
         grupo_acciones.setLayout(layout_acciones)
         layout_principal.addWidget(grupo_acciones)
 

@@ -9,7 +9,7 @@ from PySide6.QtCore import QThread, Qt
 
 from gui.common.componentes_comunes import crear_selector_carpeta, setup_logging_browser
 from logica.workers.respuesta_glosas_salud_total_logic import (
-    AjustarTXTWorker, ConvertirCSVWorker, COLUMNAS_REQUERIDAS
+    AjustarTXTWorker, ConvertirCSVWorker, CorregirSaludTotalWorker, COLUMNAS_REQUERIDAS
 )
 
 
@@ -68,6 +68,10 @@ class RespuestaGlosasSaludTotalWidget(QWidget):
         self.tab_csv = QWidget()
         self._setup_tab_csv()
         self.tabs.addTab(self.tab_csv, "2. CSV → TXT(s)")
+
+        self.tab_corregir = QWidget()
+        self._setup_tab_corregir()
+        self.tabs.addTab(self.tab_corregir, "3. Corregir y Generar RTAGLOSA (19 Reglas)")
 
         self.log_browser, log_group = setup_logging_browser("Resultados del Proceso")
         layout_principal.addWidget(log_group)
@@ -194,6 +198,80 @@ class RespuestaGlosasSaludTotalWidget(QWidget):
         layout.addWidget(grupo)
         layout.addStretch()
 
+    # --- TAB 3: Corregir y Generar RTAGLOSA (19 Reglas) ---
+
+    def _setup_tab_corregir(self):
+        layout = QVBoxLayout(self.tab_corregir)
+
+        grupo = QGroupBox("Generación Inteligente RTAGLOSA (Cumplimiento Estricto 19 Reglas)")
+        g_layout = QVBoxLayout(grupo)
+        g_layout.setSpacing(10)
+
+        # 1. Selector TXT original
+        ly_orig = QHBoxLayout()
+        ly_orig.addWidget(QLabel("TXT Original Notificado:"))
+        self.ruta_txt_orig_le = QLineEdit()
+        self.ruta_txt_orig_le.setReadOnly(True)
+        self.ruta_txt_orig_le.setPlaceholderText("Seleccione el archivo TXT oficial enviado por Salud Total…")
+        btn_orig = QPushButton("Buscar…")
+        btn_orig.clicked.connect(self._seleccionar_txt_original_corregir)
+        ly_orig.addWidget(self.ruta_txt_orig_le)
+        ly_orig.addWidget(btn_orig)
+
+        # 2. Selector Archivo de Respuestas (Excel o CSV)
+        ly_resp = QHBoxLayout()
+        ly_resp.addWidget(QLabel("Archivo de Respuestas (Excel/CSV):"))
+        self.ruta_resp_le = QLineEdit()
+        self.ruta_resp_le.setReadOnly(True)
+        self.ruta_resp_le.setPlaceholderText("Seleccione archivo diligenciado (.xlsx, .xls, .csv, .txt)…")
+        btn_resp = QPushButton("Buscar…")
+        btn_resp.clicked.connect(self._seleccionar_respuestas_corregir)
+        ly_resp.addWidget(self.ruta_resp_le)
+        ly_resp.addWidget(btn_resp)
+
+        # 3. Carpeta de Salida / Facturas
+        self.ruta_salida_corregir_le, ly_salida = crear_selector_carpeta(
+            "Carpeta Destino / Subcarpetas:", "Seleccionar carpeta donde están las facturas"
+        )
+        info_salida = QLabel(
+            "ℹ Si la carpeta contiene subcarpetas por factura (ej: FECR382088), el sistema colocará "
+            "automáticamente cada RTAGLOSA en su respectiva subcarpeta con su consecutivo diario."
+        )
+        info_salida.setWordWrap(True)
+        info_salida.setStyleSheet("color: #5DADE2; font-size: 11px;")
+
+        # 4. Filtro opcional
+        lbl_filtro = QLabel("Filtro de Facturas a procesar (Opcional - Si se deja vacío, procesa TODAS las facturas):")
+        self.text_filtro_corregir = QTextEdit()
+        self.text_filtro_corregir.setPlaceholderText("Dejar en blanco para procesar todas, o pegar una factura por línea (ej: FECR382088)")
+        self.text_filtro_corregir.setFixedHeight(65)
+
+        # 5. Resumen de reglas aplicadas automáticamente
+        info_reglas = QLabel(
+            "✔ <b>19 Reglas Automáticas:</b> Cruce por radicado exacto sin notación científica, "
+            "omisión automática de glosas en $0, normalización de códigos RE (RE9607→RE9602, RE99→RE9901, TA→RE9602), "
+            "limpieza de observaciones (sin pipes ni saltos de línea, máx 500 car.), formato numérico limpio sin $, "
+            "y estructura exacta de 12 columnas sin pipe final."
+        )
+        info_reglas.setWordWrap(True)
+        info_reglas.setStyleSheet("color: #2ECC71; font-size: 11px; background-color: #1a252f; padding: 6px; border-radius: 4px;")
+
+        btn_generar_inteligente = QPushButton("🚀 Ejecutar Validación y Generar RTAGLOSA(s)")
+        btn_generar_inteligente.setStyleSheet("font-weight: bold; font-size: 12px; padding: 8px; background-color: #27ae60;")
+        btn_generar_inteligente.clicked.connect(self._ejecutar_corregir_inteligente)
+
+        g_layout.addLayout(ly_orig)
+        g_layout.addLayout(ly_resp)
+        g_layout.addLayout(ly_salida)
+        g_layout.addWidget(info_salida)
+        g_layout.addWidget(lbl_filtro)
+        g_layout.addWidget(self.text_filtro_corregir)
+        g_layout.addWidget(info_reglas)
+        g_layout.addWidget(btn_generar_inteligente)
+
+        layout.addWidget(grupo)
+        layout.addStretch()
+
     # ------------------------------------------------------------------
     # Selección de archivos
     # ------------------------------------------------------------------
@@ -213,6 +291,22 @@ class RespuestaGlosasSaludTotalWidget(QWidget):
         )
         if ruta:
             self.ruta_csv_le.setText(ruta)
+
+    def _seleccionar_txt_original_corregir(self):
+        ruta, _ = QFileDialog.getOpenFileName(
+            self, "Seleccionar TXT Original de Salud Total", "",
+            "Archivos de texto (*.txt);;Todos los archivos (*)"
+        )
+        if ruta:
+            self.ruta_txt_orig_le.setText(ruta)
+
+    def _seleccionar_respuestas_corregir(self):
+        ruta, _ = QFileDialog.getOpenFileName(
+            self, "Seleccionar Archivo de Respuestas", "",
+            "Archivos de datos (*.xlsx *.xls *.csv *.txt);;Archivos Excel (*.xlsx *.xls);;Archivos CSV (*.csv);;Todos (*)"
+        )
+        if ruta:
+            self.ruta_resp_le.setText(ruta)
 
     # ------------------------------------------------------------------
     # Ejecución de procesos
@@ -263,12 +357,44 @@ class RespuestaGlosasSaludTotalWidget(QWidget):
         worker = ConvertirCSVWorker(ruta_csv, nit, facturas, carpeta_salida)
         self._lanzar_worker(worker)
 
+    def _ejecutar_corregir_inteligente(self):
+        ruta_txt_orig = self.ruta_txt_orig_le.text().strip()
+        ruta_resp = self.ruta_resp_le.text().strip()
+        carpeta_salida = self.ruta_salida_corregir_le.text().strip()
+        texto_filtro = self.text_filtro_corregir.toPlainText().strip()
+
+        if not ruta_txt_orig:
+            self.log_browser.append(
+                f"<font color='{self.color_error}'>Seleccione el archivo TXT original notificado por Salud Total.</font>"
+            )
+            return
+        if not ruta_resp:
+            self.log_browser.append(
+                f"<font color='{self.color_error}'>Seleccione el archivo de respuestas diligenciado (Excel o CSV).</font>"
+            )
+            return
+        if not carpeta_salida:
+            self.log_browser.append(
+                f"<font color='{self.color_error}'>Seleccione la carpeta de destino.</font>"
+            )
+            return
+
+        facturas = [r.strip().upper() for r in re.split(r'[,\s\n]+', texto_filtro) if r.strip()] if texto_filtro else []
+
+        worker = CorregirSaludTotalWorker(ruta_txt_orig, ruta_resp, carpeta_salida, facturas)
+        self._lanzar_worker(worker)
+
     # ------------------------------------------------------------------
     # Gestión de hilos
     # ------------------------------------------------------------------
 
     def _lanzar_worker(self, worker):
-        self.boton_cancelar.setEnabled(False)  # no cancelable en este flujo
+        self.boton_cancelar.setEnabled(True)
+        try:
+            self.boton_cancelar.clicked.disconnect()
+        except Exception:
+            pass
+        self.boton_cancelar.clicked.connect(self._cancelar_proceso)
         self.tabs.setEnabled(False)
         self.log_browser.clear()
 
@@ -281,6 +407,12 @@ class RespuestaGlosasSaludTotalWidget(QWidget):
         self.hilo_trabajo.started.connect(self.worker.ejecutar)
 
         self.hilo_trabajo.start()
+
+    def _cancelar_proceso(self):
+        if self.worker and hasattr(self.worker, 'cancelar'):
+            self.worker.cancelar()
+            self.log_browser.append(f"<font color='{self.color_advertencia}'>Cancelando proceso...</font>")
+            self.boton_cancelar.setEnabled(False)
 
     def _finalizar_proceso(self, resultados: dict):
         self.tabs.setEnabled(True)

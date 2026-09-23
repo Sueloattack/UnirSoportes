@@ -328,20 +328,27 @@ class ConvertirCSVWorker(QObject):
                     carpeta_destino = carpeta_encontrada
                     ubicacion_info = f" (en {os.path.basename(carpeta_encontrada)})"
                 
-                # Buscar registros en el CSV (con búsqueda flexible)
-                filas_fac = [
-                    r for r in all_rows
-                    if r.get(col_prefijo, '').strip().upper() == prefijo
-                    and r.get(col_numero, '').strip() == numero
-                ]
+                # Buscar registros en el CSV (filtrando glosa = 0 y limpiando datos)
+                col_glosa = _buscar_columna('ValorGlosaTotalxServ', fieldnames)
+                filas_fac = []
+                for r in all_rows:
+                    if r.get(col_prefijo, '').strip().upper() == prefijo and r.get(col_numero, '').strip() == numero:
+                        if col_glosa:
+                            try:
+                                v_g = float(str(r.get(col_glosa, '0')).replace('$', '').replace(',', '').strip())
+                                if v_g == 0:
+                                    continue  # Regla 3: Omitir glosas en 0
+                            except:
+                                pass
+                        filas_fac.append(r)
 
                 if not filas_fac:
-                    razon_falta = "sin datos en CSV"
+                    razon_falta = "sin datos con valor de glosa > 0 en CSV"
                     if ubicacion_info:
                         razon_falta += f", pero la carpeta existe {ubicacion_info}"
                     resultados['fallidos'].append({
                         'archivo': factura_raw,
-                        'razon': f"No se encontraron registros para {prefijo}{numero} ({razon_falta})."
+                        'razon': f"No se encontraron registros válidos para {prefijo}{numero} ({razon_falta})."
                     })
                     self.progreso_actualizado.emit(
                         f"<font color='{COLOR_WARNING}'>⚠ {prefijo}{numero}: {razon_falta}{ubicacion_info}</font>"
@@ -354,10 +361,11 @@ class ConvertirCSVWorker(QObject):
                 ruta_salida = os.path.join(carpeta_destino, nombre_salida)
 
                 with open(ruta_salida, 'w', encoding='utf-8', newline='') as f:
-                    f.write('|'.join(cols) + '|\n')
+                    # Regla 4: Sin pipe adicional al final
+                    f.write('|'.join(cols) + '\n')
                     for row in filas_fac:
-                        valores = [str(row.get(c, '')) for c in cols]
-                        f.write('|'.join(valores) + '|\n')
+                        valores = [str(row.get(c, '')).replace('|', '-').replace('\r', ' ').replace('\n', ' ').strip() for c in cols]
+                        f.write('|'.join(valores) + '\n')
 
                 self.progreso_actualizado.emit(
                     f"<font color='{COLOR_SUCCESS}'>✔ Factura <b>{prefijo}{numero}</b> → "
@@ -377,3 +385,370 @@ class ConvertirCSVWorker(QObject):
             )
 
         self.proceso_finalizado.emit(resultados)
+
+
+# ---------------------------------------------------------------------------
+# Worker 3: Corregir y Generar RTAGLOSA Inteligente (Cumplimiento 19 Reglas)
+# ---------------------------------------------------------------------------
+
+class CorregirSaludTotalWorker(QObject):
+    progreso_actualizado = Signal(str)
+    proceso_finalizado = Signal(dict)
+
+    COLUMNAS_SALIDA = [
+        "NumeroRad_",
+        "PrefijoFac_",
+        "NumeroFac_",
+        "Numreg",
+        "NombreServicio",
+        "ValorGlosaTotalxServ",
+        "CodMotvGlosaGeneral",
+        "CodMotvGlosaEspc",
+        "ValorAceptadoIPS",
+        "Codigo Respuesta a glosas",
+        "ConceptoRespuesta",
+        "Observacion IPS",
+    ]
+
+    def __init__(self, ruta_txt_original: str, ruta_respuestas: str, carpeta_salida: str, facturas_filtro: list[str] = None):
+        super().__init__()
+        self.ruta_txt_original = ruta_txt_original
+        self.ruta_respuestas = ruta_respuestas
+        self.carpeta_salida = carpeta_salida
+        self.facturas_filtro = [f.strip().upper() for f in facturas_filtro] if facturas_filtro else []
+        self.nit = "800209891"
+        self.esta_cancelado = False
+
+    def cancelar(self):
+        self.esta_cancelado = True
+
+    def _buscar_subcarpeta_factura(self, prefijo: str, numero: str) -> str | None:
+        if not os.path.isdir(self.carpeta_salida):
+            return None
+        try:
+            for item in os.listdir(self.carpeta_salida):
+                ruta_item = os.path.join(self.carpeta_salida, item)
+                if not os.path.isdir(ruta_item):
+                    continue
+                # Coincidencia con nombre de subcarpeta
+                patron_carpeta = re.search(rf'^{re.escape(prefijo)}[-_]?{re.escape(numero)}$', item, re.IGNORECASE)
+                if patron_carpeta:
+                    return ruta_item
+                # Coincidencia con archivos dentro de la subcarpeta
+                for f in os.listdir(ruta_item):
+                    if f.lower().endswith('.pdf'):
+                        match = re.search(rf'{re.escape(prefijo)}[_-]{re.escape(numero)}[_-]', f, re.IGNORECASE)
+                        if match:
+                            return ruta_item
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _limpiar_numero(val_str: str) -> float:
+        if not val_str:
+            return 0.0
+        s = str(val_str).replace('$', '').replace(' ', '').replace('\xa0', '').strip()
+        if not s or s == '-' or s == '$-':
+            return 0.0
+        # Eliminar comas de miles si existen, o convertir comas decimales
+        if ',' in s and '.' in s:
+            s = s.replace(',', '')
+        elif ',' in s:
+            s = s.replace(',', '.')
+        try:
+            return float(s)
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _normalizar_codigo_re(cod_raw: str, val_aceptado: float, val_glosa: float) -> str:
+        s = str(cod_raw).upper().strip().replace(' ', '')
+        if '9607' in s:
+            return 'RE9602'
+        if '9901' in s or s == 'RE99':
+            return 'RE9901'
+        if '9706' in s:
+            return 'RE9701'
+        if '4|30' in s or '4/30' in s:
+            return 'RE9901'
+        if s == 'TA':
+            return 'RE9602'
+        if s in ['RE9602', 'RE9901', 'RE9701', 'RE9601', 'RE9702', 'RE9703', 'RE9704', 'RE9705']:
+            return s
+        
+        # Inferencia por valores si viene vacío o ambiguo
+        if val_aceptado == 0.0:
+            return 'RE9901'  # Ratifica/Objeción total
+        elif val_glosa > 0 and val_aceptado >= val_glosa:
+            return 'RE9701'  # Aceptación total
+        else:
+            return 'RE9602'  # Soporta de manera parcial y/o total
+
+    @staticmethod
+    def _obtener_concepto_respuesta(codigo_re: str) -> str:
+        mapa = {
+            'RE9901': 'Ratifica glosa',
+            'RE9602': 'Soporta de manera parcial y/o total',
+            'RE9701': 'Acepta glosa',
+            'RE9601': 'Soporta glosa total',
+            'RE9702': 'Acepta glosa parcial',
+            'RE9703': 'Acepta glosa total',
+            'RE9704': 'Acepta glosa por devolución',
+            'RE9705': 'Acepta glosa por conciliación'
+        }
+        return mapa.get(codigo_re, 'Soporta de manera parcial y/o total')
+
+    @staticmethod
+    def _sanitizar_observacion(obs_raw: str, codigo_re: str) -> str:
+        s = str(obs_raw or '').replace('\r', ' ').replace('\n', ' ').replace('\t', ' ').replace('|', '-')
+        s = re.sub(r'\s+', ' ', s).strip()
+        if not s:
+            if codigo_re == 'RE9901':
+                s = "Se ratifica glosa según soportes médicos y factura adjunta."
+            elif codigo_re == 'RE9701':
+                s = "Se acepta glosa aplicada por la entidad."
+            else:
+                s = "Se adjuntan soportes clínicos y administrativos para levantamiento de glosa."
+        return s[:500]
+
+    def ejecutar(self):
+        import pandas as pd
+        resultados = {'exitosos': [], 'fallidos': []}
+        try:
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_INFO};'><b>[Paso 1/5]</b> Leyendo archivo TXT original notificado por Salud Total...</p>"
+            )
+
+            # 1. Leer TXT Original (verdad absoluta para radicación y glosa notificada)
+            headers_orig, rows_orig = leer_txt_pipe(self.ruta_txt_original)
+            if not rows_orig:
+                resultados['fallidos'].append({'archivo': self.ruta_txt_original, 'razon': 'El TXT original está vacío.'})
+                self.proceso_finalizado.emit(resultados)
+                return
+
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_DEFAULT};'>- TXT Original cargado: <b>{len(rows_orig)}</b> registros leídos.</p>"
+            )
+
+            # 2. Filtrar filas originales descartando ValorGlosaTotalxServ == 0 (Regla 3)
+            col_pref_o = _buscar_columna('PrefijoFac_', headers_orig)
+            col_num_o = _buscar_columna('NumeroFac_', headers_orig)
+            col_rad_o = _buscar_columna('NumeroRad_', headers_orig)
+            col_numreg_o = _buscar_columna('Numreg', headers_orig)
+            col_serv_o = _buscar_columna('NombreServicio', headers_orig)
+            col_glosa_o = _buscar_columna('ValorGlosaTotalxServ', headers_orig)
+            col_gen_o = _buscar_columna('CodMotvGlosaGeneral', headers_orig)
+            col_espc_o = _buscar_columna('CodMotvGlosaEspc', headers_orig)
+
+            if not (col_pref_o and col_num_o and col_glosa_o):
+                resultados['fallidos'].append({
+                    'archivo': self.ruta_txt_original,
+                    'razon': 'El TXT original no tiene las columnas obligatorias (PrefijoFac_, NumeroFac_, ValorGlosaTotalxServ).'
+                })
+                self.proceso_finalizado.emit(resultados)
+                return
+
+            originales_validos = []
+            omitidos_cero = 0
+            for r in rows_orig:
+                v_g = self._limpiar_numero(r.get(col_glosa_o, '0'))
+                if v_g == 0:
+                    omitidos_cero += 1
+                    continue
+                pref = r.get(col_pref_o, '').strip().upper()
+                num = r.get(col_num_o, '').strip()
+                numreg = r.get(col_numreg_o, '').strip() if col_numreg_o else ''
+                c_gen = r.get(col_gen_o, '').strip() if col_gen_o else ''
+                c_espc = r.get(col_espc_o, '').strip() if col_espc_o else ''
+                
+                # Conservar el registro original
+                originales_validos.append({
+                    'NumeroRad_': r.get(col_rad_o, '').strip(),
+                    'PrefijoFac_': pref,
+                    'NumeroFac_': num,
+                    'Numreg': numreg,
+                    'NombreServicio': r.get(col_serv_o, '').strip() if col_serv_o else '',
+                    'ValorGlosaTotalxServ': f"{v_g:.0f}" if v_g.is_integer() else f"{v_g:.2f}",
+                    'ValorGlosa_float': v_g,
+                    'CodMotvGlosaGeneral': c_gen,
+                    'CodMotvGlosaEspc': c_espc,
+                    'key_exacta': (pref, num, numreg, c_gen, c_espc),
+                    'key_fallback': (pref, num, numreg)
+                })
+
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_SUCCESS};'>- Registros con glosa activa: <b>{len(originales_validos)}</b> (Omitidos <b>{omitidos_cero}</b> registros con glosa en $0 según Regla 3).</p>"
+            )
+
+            # 3. Leer archivo de respuestas (Excel o CSV/TXT)
+            self.progreso_actualizado.emit(
+                f"<br><p style='color:{COLOR_INFO};'><b>[Paso 2/5]</b> Leyendo archivo de respuestas: <b>{os.path.basename(self.ruta_respuestas)}</b>...</p>"
+            )
+
+            ext_resp = os.path.splitext(self.ruta_respuestas)[1].lower()
+            if ext_resp in ['.xlsx', '.xls']:
+                df_resp = pd.read_excel(self.ruta_respuestas, dtype=str)
+                resp_rows = df_resp.fillna('').to_dict(orient='records')
+            else:
+                with open(self.ruta_respuestas, 'r', encoding='utf-8-sig', errors='replace') as f:
+                    sample = f.read(4096)
+                    f.seek(0)
+                    delim = ';' if sample.count(';') > sample.count(',') else (',' if ',' in sample else '|')
+                    reader = csv.DictReader(f, delimiter=delim)
+                    resp_rows = list(reader)
+
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_DEFAULT};'>- Archivo de respuestas cargado: <b>{len(resp_rows)}</b> filas detectadas.</p>"
+            )
+
+            # Mapear columnas del archivo de respuesta
+            sample_keys = list(resp_rows[0].keys()) if resp_rows else []
+            col_r_pref = _buscar_columna('PrefijoFac_', sample_keys) or _buscar_columna('Prefijo', sample_keys)
+            col_r_num = _buscar_columna('NumeroFac_', sample_keys) or _buscar_columna('Numero', sample_keys) or _buscar_columna('Factura', sample_keys)
+            col_r_numreg = _buscar_columna('Numreg', sample_keys)
+            col_r_gen = _buscar_columna('CodMotvGlosaGeneral', sample_keys)
+            col_r_espc = _buscar_columna('CodMotvGlosaEspc', sample_keys)
+            col_r_acept = _buscar_columna('ValorAceptadoIPS', sample_keys) or _buscar_columna('ValorAceptado', sample_keys)
+            col_r_cod = _buscar_columna('Codigo Respuesta a glosas', sample_keys) or _buscar_columna('CodigoRespuesta', sample_keys) or _buscar_columna('Codigo', sample_keys)
+            col_r_obs = _buscar_columna('Observacion IPS', sample_keys) or _buscar_columna('Observacion', sample_keys) or _buscar_columna('Observaciones', sample_keys)
+
+            # Construir índice de respuestas
+            mapa_respuestas = {}
+            for r in resp_rows:
+                p = r.get(col_r_pref, '').strip().upper() if col_r_pref else ''
+                n = r.get(col_r_num, '').strip() if col_r_num else ''
+                if not p and n:
+                    parsed = _parsear_factura(n)
+                    if parsed:
+                        p, n = parsed
+                nr = r.get(col_r_numreg, '').strip() if col_r_numreg else ''
+                g = r.get(col_r_gen, '').strip() if col_r_gen else ''
+                e = r.get(col_r_espc, '').strip() if col_r_espc else ''
+                v_ac = r.get(col_r_acept, '') if col_r_acept else '0'
+                c_re = r.get(col_r_cod, '') if col_r_cod else ''
+                obs = r.get(col_r_obs, '') if col_r_obs else ''
+
+                k_ex = (p, n, nr, g, e)
+                k_fb = (p, n, nr)
+                data_item = {'v_ac': v_ac, 'c_re': c_re, 'obs': obs}
+                if k_ex not in mapa_respuestas:
+                    mapa_respuestas[k_ex] = data_item
+                if k_fb not in mapa_respuestas:
+                    mapa_respuestas[k_fb] = data_item
+
+            # 4. Cruzar y aplicar reglas
+            self.progreso_actualizado.emit(
+                f"<br><p style='color:{COLOR_INFO};'><b>[Paso 3/5]</b> Cruzando datos y aplicando 19 Reglas de Validación...</p>"
+            )
+
+            facturas_agrupadas = {}
+            for orig in originales_validos:
+                pref = orig['PrefijoFac_']
+                num = orig['NumeroFac_']
+                id_factura = f"{pref}{num}"
+
+                if self.facturas_filtro and id_factura not in self.facturas_filtro:
+                    continue
+
+                # Buscar datos de respuesta
+                resp_info = mapa_respuestas.get(orig['key_exacta']) or mapa_respuestas.get(orig['key_fallback']) or {}
+                
+                v_glosa_float = orig['ValorGlosa_float']
+                v_aceptado_float = self._limpiar_numero(resp_info.get('v_ac', '0'))
+                
+                # Regla 5: ValorAceptadoIPS no puede ser negativo ni mayor que la glosa notificada
+                if v_aceptado_float < 0:
+                    v_aceptado_float = 0.0
+                if v_aceptado_float > v_glosa_float:
+                    v_aceptado_float = v_glosa_float
+
+                str_aceptado = f"{v_aceptado_float:.0f}" if v_aceptado_float.is_integer() else f"{v_aceptado_float:.2f}"
+
+                # Regla 6: Normalizar código RE
+                cod_re_norm = self._normalizar_codigo_re(resp_info.get('c_re', ''), v_aceptado_float, v_glosa_float)
+
+                # Regla 7: ConceptoRespuesta
+                concepto_norm = self._obtener_concepto_respuesta(cod_re_norm)
+
+                # Regla 8: Sanitizar observación
+                obs_norm = self._sanitizar_observacion(resp_info.get('obs', ''), cod_re_norm)
+
+                # Fila final de 12 columnas exactas
+                fila_final = [
+                    orig['NumeroRad_'],
+                    orig['PrefijoFac_'],
+                    orig['NumeroFac_'],
+                    orig['Numreg'],
+                    orig['NombreServicio'],
+                    orig['ValorGlosaTotalxServ'],
+                    orig['CodMotvGlosaGeneral'],
+                    orig['CodMotvGlosaEspc'],
+                    str_aceptado,
+                    cod_re_norm,
+                    concepto_norm,
+                    obs_norm
+                ]
+
+                if id_factura not in facturas_agrupadas:
+                    facturas_agrupadas[id_factura] = []
+                facturas_agrupadas[id_factura].append(fila_final)
+
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_SUCCESS};'>- Facturas listas para generación: <b>{len(facturas_agrupadas)}</b> facturas.</p>"
+            )
+
+            # 5. Generar archivos RTAGLOSA
+            self.progreso_actualizado.emit(
+                f"<br><p style='color:{COLOR_INFO};'><b>[Paso 4/5]</b> Generando archivos TXT en carpetas correspondientes...</p>"
+            )
+
+            fecha_hoy = date.today().strftime("%d%m%Y")
+            archivos_creados = 0
+
+            for id_fac, filas_txt in sorted(facturas_agrupadas.items()):
+                if self.esta_cancelado:
+                    break
+
+                prefijo = filas_txt[0][1]
+                numero = filas_txt[0][2]
+
+                # Buscar subcarpeta correspondiente
+                subcarpeta = self._buscar_subcarpeta_factura(prefijo, numero)
+                destino_fac = subcarpeta if subcarpeta else self.carpeta_salida
+                ubicacion_txt = f" (en {os.path.basename(subcarpeta)})" if subcarpeta else ""
+
+                os.makedirs(destino_fac, exist_ok=True)
+                consecutivo = obtener_siguiente_consecutivo(destino_fac)
+                nombre_archivo = f"RTAGLOSA_{self.nit}_{fecha_hoy}_{consecutivo}.txt"
+                ruta_completa = os.path.join(destino_fac, nombre_archivo)
+
+                # Escribir archivo según Regla 4 (exactamente 12 columnas, sin pipe al final)
+                with open(ruta_completa, 'w', encoding='utf-8', newline='') as f:
+                    f.write('|'.join(self.COLUMNAS_SALIDA) + '\n')
+                    for f_vals in filas_txt:
+                        f.write('|'.join(f_vals) + '\n')
+
+                archivos_creados += 1
+                msg = f"✔ Factura <b>{id_fac}</b> → <b>{nombre_archivo}</b> ({len(filas_txt)} registros){ubicacion_txt}"
+                self.progreso_actualizado.emit(f"<p style='color:{COLOR_SUCCESS}; margin:2px 0;'>{msg}</p>")
+                resultados['exitosos'].append({
+                    'factura': id_fac,
+                    'archivo': nombre_archivo,
+                    'registros': len(filas_txt),
+                    'ruta': ruta_completa
+                })
+
+            # Resumen final
+            self.progreso_actualizado.emit("<br><b>================ RESUMEN GENERACIÓN RTAGLOSA ================</b>")
+            self.progreso_actualizado.emit(f"<p><b>Total archivos generados exitosamente:</b> {archivos_creados}</p>")
+            self.progreso_actualizado.emit(f"<p><b>Total registros con glosa activa:</b> {sum(len(v) for v in facturas_agrupadas.values())}</p>")
+            self.progreso_actualizado.emit(f"<p><b>Total registros $0 omitidos (Regla 3):</b> {omitidos_cero}</p>")
+            self.progreso_actualizado.emit("<b>==============================================================</b><br>")
+
+        except Exception as e:
+            self.progreso_actualizado.emit(f"<p style='color:{COLOR_ERROR};'>Error crítico en generación inteligente: {e}</p>")
+            resultados['fallidos'].append({'archivo': 'CRÍTICO', 'razon': str(e)})
+
+        self.proceso_finalizado.emit(resultados)
+

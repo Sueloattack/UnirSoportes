@@ -32,7 +32,7 @@ class RenombradorWorker(QObject):
     def ejecutar(self):
         self.progreso_actualizado.emit(f"<p style='color:{COLOR_INFO};'>Iniciando modo <b>'{self.modo.upper()}'</b>...</p><p style='color:{COLOR_DEFAULT};'>Directorio: {self.ruta_carpeta_raiz}</p>")
         
-        if self.modo == 'escolar':
+        if self.modo == 'escolar' or self.modo == 'activa':
             self.renombrar_escolares_en_subcarpetas()
         elif self.modo == 'sura-arl':
             self.renombrar_carpetas_sura_arl()
@@ -42,8 +42,10 @@ class RenombradorWorker(QObject):
             self.renombrar_json_en_raiz()
         elif self.modo == 'json_cascada':
             self.procesar_json_cascada_y_carpetas()
-        elif self.modo == 'validar_aeo':
-            self.validar_aeo_en_jsons()
+        elif self.modo == 'validar_mundial':
+            self.validar_modo_mundial()
+        elif self.modo == 'cuv_nota_ajuste':
+            self.ajustar_cuv_nota_ajuste()
         else:
             resultados = {'exitosos': [], 'fallidos': [{'archivo': 'N/A', 'razon': f"Modo '{self.modo}' desconocido."}]}
             self.proceso_finalizado.emit(resultados)
@@ -450,7 +452,394 @@ class RenombradorWorker(QObject):
 
         self.proceso_finalizado.emit(resultados)
 
-    def validar_aeo_en_jsons(self):
+    def validar_modo_mundial(self):
+        import shutil
+        import re
+        import pypdf
+        import pandas as pd
+
+        resultados = {'exitosos': [], 'fallidos': []}
+        try:
+            if not os.path.isdir(self.ruta_carpeta_raiz):
+                self.emit_fallo(resultados, "N/A", "La ruta seleccionada no existe o no es un directorio.")
+                self.proceso_finalizado.emit(resultados)
+                return
+
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_INFO};'>Iniciando validación y organización de <b>Modo Mundial</b>...</p>"
+            )
+
+            carpetas_reservadas = {'nuevo_metodo', 'antiguo_metodo', 'metodo_nuevo', 'metodo_antiguo', 'nuevo', 'antiguo'}
+            
+            # Detectar subcarpetas que no sean las de destino
+            subdirs = [
+                os.path.join(self.ruta_carpeta_raiz, d)
+                for d in os.listdir(self.ruta_carpeta_raiz)
+                if os.path.isdir(os.path.join(self.ruta_carpeta_raiz, d)) and d.lower() not in carpetas_reservadas
+            ]
+
+            es_modo_subcarpetas = len(subdirs) > 0
+            targets = []
+
+            if es_modo_subcarpetas:
+                for s in sorted(subdirs):
+                    targets.append((os.path.basename(s), s, True))
+            else:
+                # Si no hay subcarpetas sueltas, revisar si ya están organizadas en NUEVO_METODO / ANTIGUO_METODO
+                ya_organizadas = []
+                for cat in ['NUEVO_METODO', 'ANTIGUO_METODO']:
+                    cat_path = os.path.join(self.ruta_carpeta_raiz, cat)
+                    if os.path.isdir(cat_path):
+                        for d in sorted(os.listdir(cat_path)):
+                            full_d = os.path.join(cat_path, d)
+                            if os.path.isdir(full_d):
+                                ya_organizadas.append((d, full_d, True))
+                
+                if ya_organizadas:
+                    targets = ya_organizadas
+                else:
+                    # Si no hay subcarpetas, buscar archivos PDF en la raíz
+                    archivos_raiz = [
+                        f for f in os.listdir(self.ruta_carpeta_raiz)
+                        if f.lower().endswith('.pdf') and not f.lower().endswith('-soporte.pdf')
+                    ]
+                    for f in sorted(archivos_raiz):
+                        targets.append((os.path.splitext(f)[0], os.path.join(self.ruta_carpeta_raiz, f), False))
+
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_DEFAULT};'>Analizando y organizando <b>{len(targets)}</b> elementos...</p>"
+            )
+
+            def parse_monto(pattern, text):
+                m = re.search(pattern, text, re.IGNORECASE)
+                if m:
+                    s = m.group(1).replace('$', '').replace(',', '').strip()
+                    try:
+                        return float(s)
+                    except:
+                        return None
+                return None
+
+            def determinar_estado_glosa(full_text, doc_code, v_rec, v_obj, v_pag):
+                prefijo = doc_code.split('-')[0].upper() if '-' in doc_code else doc_code.upper()
+                if prefijo in ['DEV', 'GIN'] or 'tipo devolucin' in full_text.lower() or 'tipo devolucion' in full_text.lower() or 'debe ser radicada nuevamente' in full_text.lower():
+                    return 'DEVOLUCION'
+                if prefijo == 'OBJ':
+                    return 'OBJECION TOTAL'
+                if v_pag is not None:
+                    if v_pag == 0:
+                        return 'OBJECION TOTAL'
+                    elif v_pag > 0:
+                        if v_obj is not None and v_obj > 0:
+                            return 'GLOSA PARCIAL'
+                        else:
+                            return 'PAGO TOTAL (SIN GLOSA)'
+                if v_obj is not None and v_rec is not None:
+                    if v_obj >= v_rec and v_rec > 0:
+                        return 'OBJECION TOTAL'
+                    elif v_obj > 0:
+                        return 'GLOSA PARCIAL'
+                if v_obj and v_obj > 0:
+                    return 'GLOSA PARCIAL'
+                if 'rechazo' in full_text.lower() or 'objecin total' in full_text.lower():
+                    return 'OBJECION TOTAL'
+                if 'aclarar' in full_text.lower():
+                    return 'DEVOLUCION'
+                return 'LIQUIDACION'
+
+            dir_nuevo = os.path.join(self.ruta_carpeta_raiz, "NUEVO_METODO")
+            dir_antiguo = os.path.join(self.ruta_carpeta_raiz, "ANTIGUO_METODO")
+
+            lista_nuevo_parcial = []
+            lista_nuevo_devolucion = []
+            lista_nuevo_total = []
+            lista_antiguo = []
+            lista_no_identificados = []
+            registros_excel = []
+
+            for nombre_item, ruta_item, es_subcarpeta in targets:
+                if self.esta_cancelado:
+                    break
+
+                carta_pdf = None
+                ruta_carta = None
+
+                if es_subcarpeta:
+                    try:
+                        archivos = os.listdir(ruta_item)
+                    except Exception as e:
+                        self.emit_fallo(resultados, nombre_item, f"Error listando carpeta: {e}")
+                        continue
+
+                    pdfs = [f for f in archivos if f.lower().endswith('.pdf')]
+                    if not pdfs:
+                        continue
+
+                    # Prioridad 1: mundial, glosa, liq, obj, dev, gin
+                    for f in pdfs:
+                        f_low = f.lower()
+                        if any(k in f_low for k in ['mundial', 'glosa', 'liq', 'obj', 'dev', 'gin']) and not f_low.endswith('-soporte.pdf'):
+                            carta_pdf = f
+                            break
+
+                    # Prioridad 2: consecutivo numérico inicial
+                    if not carta_pdf:
+                        for f in pdfs:
+                            f_low = f.lower()
+                            if re.match(r'^\d{4,}', f) and not f_low.endswith('-soporte.pdf'):
+                                carta_pdf = f
+                                break
+
+                    # Prioridad 3: descartar anexos
+                    if not carta_pdf:
+                        descartes = ['soporte', 'hc', 'epi', 'fur', 'certificado', 'peticion']
+                        for f in pdfs:
+                            f_low = f.lower()
+                            if not any(d in f_low for d in descartes) and f_low != f'{nombre_item.lower()}.pdf':
+                                carta_pdf = f
+                                break
+
+                    # Prioridad 4: primer PDF no soporte
+                    if not carta_pdf:
+                        for f in pdfs:
+                            if not f.lower().endswith('-soporte.pdf'):
+                                carta_pdf = f
+                                break
+
+                    if not carta_pdf:
+                        continue
+
+                    ruta_carta = os.path.join(ruta_item, carta_pdf)
+                else:
+                    carta_pdf = os.path.basename(ruta_item)
+                    ruta_carta = ruta_item
+
+                rel_path = os.path.relpath(ruta_carta, self.ruta_carpeta_raiz)
+
+                try:
+                    reader = pypdf.PdfReader(ruta_carta)
+                    full_text = ''
+                    for p in reader.pages:
+                        full_text += '\n' + (p.extract_text() or '')
+
+                    # Extraer Factura / Reclamación
+                    factura = None
+                    m_arch = re.search(r'(COEX|FECR|FERR|HAM|EPI|DQX|RAD|[A-Za-z]{3,4})[-_]?(\d+)', carta_pdf, re.IGNORECASE)
+                    if m_arch:
+                        factura = f"{m_arch.group(1).upper()}{m_arch.group(2)}"
+                    else:
+                        m_rec = re.search(r'reclamaci[oó]n\s*:?\s*([A-Za-z0-9_-]+)', full_text, re.IGNORECASE)
+                        if m_rec:
+                            val = m_rec.group(1).strip()
+                            if len(val) >= 3 and val.lower() not in ['es', 'de', 'del', 'la', 'para', 'en', 'por', 'con', 'formulada']:
+                                factura = val
+                        if not factura:
+                            m_fac = re.search(r'Facturas?\s*:?\s*([A-Za-z0-9_-]+)', full_text, re.IGNORECASE)
+                            if m_fac:
+                                val = m_fac.group(1).strip()
+                                if len(val) >= 3 and val.lower() not in ['es', 'de', 'del', 'la', 'item']:
+                                    factura = val
+
+                    if not factura or len(factura) < 3 or 'formulada' in factura.lower():
+                        factura = nombre_item
+
+                    # Extraer Siniestro
+                    siniestro = ''
+                    m_sin = re.search(r'siniestro\s*(?:No\.?)?\s*:?\s*([0-9-]+)', full_text, re.IGNORECASE)
+                    if m_sin:
+                        siniestro = m_sin.group(1).strip()
+
+                    # Extraer Radicación
+                    radicacion = ''
+                    m_rad = re.search(r'(?:radicaci[oó]n\s*:?\s*|)(CMVIQ\w+|RIQ\w+|DIQ\w+)', full_text, re.IGNORECASE)
+                    if not m_rad:
+                        m_rad = re.search(r'\b([A-Z]{2,}\d*(?:037|034)\d+)\b', full_text)
+                    if not m_rad:
+                        m_rad = re.search(r'radicaci[oó]n\s*:?\s*([A-Za-z0-9]+)', full_text, re.IGNORECASE)
+
+                    if m_rad:
+                        radicacion = m_rad.group(1).strip()
+
+                    # Extraer Código de Documento
+                    doc_codes = re.findall(r'\b(DEV-\d+|LIQ-\d+|OBJ-\d+|GNS-LIQ-\d+|GIN-\d+)\b', full_text, re.IGNORECASE)
+                    doc_code = doc_codes[0].upper() if doc_codes else ''
+
+                    # Extraer Valores Monetarios
+                    v_rec = parse_monto(r'Valor\s+de\s+Reclamaci[oó]n\s*:?\s*[$]?\s*([0-9.,]+)', full_text)
+                    v_obj = parse_monto(r'Valor\s+objetado(?:\s+Actual)?\s*:?\s*[$]?\s*([0-9.,]+)', full_text)
+                    v_pag = parse_monto(r'Valor\s+Pagado(?:\s+Actual)?\s*:?\s*[$]?\s*([0-9.,]+)', full_text)
+
+                    # Clasificar Método
+                    if '037' in radicacion:
+                        metodo = 'NUEVO (037)'
+                        carpeta_destino_categoria = dir_nuevo
+                        nombre_destino_visible = "NUEVO_METODO"
+                    elif '034' in radicacion:
+                        metodo = 'ANTIGUO (034)'
+                        carpeta_destino_categoria = dir_antiguo
+                        nombre_destino_visible = "ANTIGUO_METODO"
+                    elif 'rpt_solicitud_stro_soat' in full_text or 'sise' in full_text.lower():
+                        metodo = 'ANTIGUO (SISE)'
+                        radicacion = 'SISE'
+                        carpeta_destino_categoria = dir_antiguo
+                        nombre_destino_visible = "ANTIGUO_METODO"
+                    else:
+                        metodo = 'NO DETERMINADO'
+                        carpeta_destino_categoria = None
+                        nombre_destino_visible = "Sin mover"
+
+                    # Determinar Estado de Glosa
+                    estado_glosa = determinar_estado_glosa(full_text, doc_code, v_rec, v_obj, v_pag)
+
+                    # Agrupar para resumen
+                    if metodo == 'NUEVO (037)':
+                        if estado_glosa == 'GLOSA PARCIAL':
+                            lista_nuevo_parcial.append(factura)
+                            color_estado = COLOR_SUCCESS
+                        elif estado_glosa == 'DEVOLUCION':
+                            lista_nuevo_devolucion.append(factura)
+                            color_estado = '#e74c3c'  # Rojo
+                        elif estado_glosa == 'OBJECION TOTAL':
+                            lista_nuevo_total.append(factura)
+                            color_estado = '#e67e22'  # Naranja
+                        else:
+                            color_estado = COLOR_DEFAULT
+                    elif 'ANTIGUO' in metodo:
+                        lista_antiguo.append(factura)
+                        color_estado = '#e67e22'
+                    else:
+                        lista_no_identificados.append(factura)
+                        color_estado = COLOR_ERROR
+
+                    # Mover carpeta o archivo a su carpeta correspondiente
+                    ruta_final = ruta_item
+                    if carpeta_destino_categoria:
+                        os.makedirs(carpeta_destino_categoria, exist_ok=True)
+                        dest_item = os.path.join(carpeta_destino_categoria, os.path.basename(ruta_item))
+                        if not os.path.exists(dest_item):
+                            try:
+                                shutil.move(ruta_item, dest_item)
+                                ruta_final = dest_item
+                            except Exception as em:
+                                self.progreso_actualizado.emit(
+                                    f"<p style='color:{COLOR_ERROR};'>Error al mover '{nombre_item}': {em}</p>"
+                                )
+                        else:
+                            ruta_final = dest_item
+
+                    # Detalle en el log
+                    info_montos = ""
+                    if v_pag is not None or v_obj is not None:
+                        pag_txt = f"${v_pag:,.0f}" if v_pag is not None else "N/A"
+                        obj_txt = f"${v_obj:,.0f}" if v_obj is not None else "N/A"
+                        info_montos = f"[Pagado: {pag_txt} | Objetado: {obj_txt}] "
+
+                    msg = (
+                        f"Factura: <b>{factura}</b> | Carpeta: {nombre_item} -> "
+                        f"<b>{metodo}</b> | "
+                        f"<span style='color:{color_estado}; font-weight:bold;'>[{estado_glosa}]</span> "
+                        f"{info_montos} "
+                        f"<i>-> {nombre_destino_visible}/</i>"
+                    )
+                    self.progreso_actualizado.emit(f"<p style='margin:2px 0;'>{msg}</p>")
+
+                    item_registro = {
+                        'Carpeta': nombre_item,
+                        'Factura': factura,
+                        'Metodo': metodo,
+                        'Estado_Glosa': estado_glosa,
+                        'Codigo_Documento': doc_code,
+                        'Radicacion': radicacion,
+                        'Siniestro': siniestro,
+                        'Valor_Reclamado': v_rec,
+                        'Valor_Objetado': v_obj,
+                        'Valor_Pagado': v_pag,
+                        'Archivo_Carta': carta_pdf,
+                        'Ubicacion_Final': ruta_final
+                    }
+                    registros_excel.append(item_registro)
+
+                    if metodo != 'NO DETERMINADO':
+                        resultados['exitosos'].append({'archivo': rel_path, 'razon': f"{metodo} [{estado_glosa}]"})
+                    else:
+                        self.emit_fallo(resultados, rel_path, "No se pudo determinar si es 037 o 034 en carta glosa.")
+
+                except Exception as e:
+                    self.emit_fallo(resultados, rel_path, f"Error leyendo PDF: {e}")
+
+            # Generar Excel estructurado con pestañas
+            if registros_excel:
+                try:
+                    df_total = pd.DataFrame(registros_excel)
+                    ruta_excel = os.path.join(self.ruta_carpeta_raiz, "Clasificacion_Mundial_Metodos.xlsx")
+
+                    df_nuevo = df_total[df_total['Metodo'] == 'NUEVO (037)']
+                    df_antiguo = df_total[df_total['Metodo'].str.startswith('ANTIGUO')]
+
+                    with pd.ExcelWriter(ruta_excel, engine='openpyxl') as writer:
+                        df_total.to_excel(writer, sheet_name='Todas_Facturas', index=False)
+                        if not df_nuevo.empty:
+                            df_nuevo.to_excel(writer, sheet_name='Nuevo_Metodo', index=False)
+                        if not df_antiguo.empty:
+                            df_antiguo.to_excel(writer, sheet_name='Antiguo_Metodo', index=False)
+
+                    self.progreso_actualizado.emit(
+                        f"<br><p style='color:{COLOR_SUCCESS};'>[EXCEL] <b>Reporte Excel completo generado en:</b> {ruta_excel}</p>"
+                    )
+                except Exception as e:
+                    self.progreso_actualizado.emit(
+                        f"<p style='color:{COLOR_ERROR};'>No se pudo guardar el archivo Excel: {e}</p>"
+                    )
+
+            # Resumen final en log
+            total_analizadas = len(registros_excel)
+            total_nuevo = len(lista_nuevo_parcial) + len(lista_nuevo_devolucion) + len(lista_nuevo_total)
+            
+            self.progreso_actualizado.emit("<br><b>================ RESUMEN MODO MUNDIAL ================</b>")
+            self.progreso_actualizado.emit(f"<p><b>Total Facturas Procesadas y Separadas:</b> {total_analizadas}</p>")
+            
+            # Nuevo Método Detallado
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_SUCCESS}; font-size:13px;'><b>[NUEVO METODO 037] -> Total: {total_nuevo} facturas (Movidas a NUEVO_METODO/)</b></p>"
+            )
+            self.progreso_actualizado.emit(
+                f"<p style='margin-left:15px; color:{COLOR_SUCCESS};'>- <b>Glosas Parciales: {len(lista_nuevo_parcial)}</b></p>"
+            )
+            if lista_nuevo_parcial:
+                self.progreso_actualizado.emit(f"<p style='margin-left:25px; color:{COLOR_DEFAULT};'><i>Lista Parciales:</i> {', '.join(lista_nuevo_parcial)}</p>")
+
+            self.progreso_actualizado.emit(
+                f"<p style='margin-left:15px; color:#e74c3c;'>- <b>Devoluciones: {len(lista_nuevo_devolucion)}</b></p>"
+            )
+            if lista_nuevo_devolucion:
+                self.progreso_actualizado.emit(f"<p style='margin-left:25px; color:{COLOR_DEFAULT};'><i>Lista Devoluciones:</i> {', '.join(lista_nuevo_devolucion)}</p>")
+
+            self.progreso_actualizado.emit(
+                f"<p style='margin-left:15px; color:#e67e22;'>- <b>Objeciones Totales (Pagado $0): {len(lista_nuevo_total)}</b></p>"
+            )
+            if lista_nuevo_total:
+                self.progreso_actualizado.emit(f"<p style='margin-left:25px; color:{COLOR_DEFAULT};'><i>Lista Objeciones Totales:</i> {', '.join(lista_nuevo_total)}</p>")
+
+            # Antiguo Método
+            if lista_antiguo:
+                self.progreso_actualizado.emit(
+                    f"<br><p style='color:#e67e22; font-size:13px;'><b>[ANTIGUO METODO 034 / SISE] -> Total: {len(lista_antiguo)} facturas (Movidas a ANTIGUO_METODO/)</b></p>"
+                )
+                self.progreso_actualizado.emit(f"<p style='margin-left:15px; color:{COLOR_DEFAULT};'><i>Lista Antiguo:</i> {', '.join(lista_antiguo)}</p>")
+
+            if lista_no_identificados:
+                self.progreso_actualizado.emit(
+                    f"<br><p style='color:{COLOR_ERROR}; font-size:13px;'><b>[NO DETERMINADAS]: {len(lista_no_identificados)} facturas</b></p>"
+                )
+                self.progreso_actualizado.emit(f"<p style='margin-left:15px; color:{COLOR_DEFAULT};'><i>Lista:</i> {', '.join(lista_no_identificados)}</p>")
+            self.progreso_actualizado.emit("<b>======================================================</b><br>")
+
+        except Exception as e:
+            self.emit_fallo(resultados, "CRÍTICO", f"Error general al validar modo mundial: {e}")
+
+        self.proceso_finalizado.emit(resultados)
+
+    def ajustar_cuv_nota_ajuste(self):
         import json
         resultados = {'exitosos': [], 'fallidos': []}
         try:
@@ -459,90 +848,101 @@ class RenombradorWorker(QObject):
                 self.proceso_finalizado.emit(resultados)
                 return
 
-            # Obtener archivos JSON recursivamente
-            todos_archivos = []
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_INFO};'>Buscando archivos CUV JSON en: {self.ruta_carpeta_raiz} (búsqueda recursiva)...</p>"
+            )
+
+            archivos_candidatos = []
             for root, dirs, files in os.walk(self.ruta_carpeta_raiz):
                 if self.esta_cancelado:
                     break
                 for f in files:
                     if f.lower().endswith('.json'):
-                        todos_archivos.append(os.path.join(root, f))
+                        archivos_candidatos.append(os.path.join(root, f))
 
-            if not todos_archivos:
-                self.emit_fallo(resultados, "N/A", "No se encontraron archivos .json en la carpeta ni en sus subcarpetas.", 'warning')
+            if not archivos_candidatos:
+                self.emit_fallo(resultados, "N/A", "No se encontraron archivos .json en la carpeta raíz ni en subcarpetas.", 'warning')
                 self.proceso_finalizado.emit(resultados)
                 return
 
-            self.progreso_actualizado.emit(f"<p style='color:{COLOR_INFO};'>Validando AEO en {len(todos_archivos)} archivos JSON (recursivo)...</p>")
-            
-            aeo_files = []
-            other_files = []
-            
-            for base_path in todos_archivos:
+            procesados = 0
+            modificados = 0
+            ya_al_dia = 0
+
+            for ruta_json in archivos_candidatos:
                 if self.esta_cancelado:
                     break
-
-                base_file = os.path.basename(base_path)
-                # Ruta relativa para que el log se vea limpio y descriptivo
-                rel_path = os.path.relpath(base_path, self.ruta_carpeta_raiz)
                 
-                # Parse JSON
+                nombre_archivo = os.path.basename(ruta_json)
+                rel_path = os.path.relpath(ruta_json, self.ruta_carpeta_raiz)
+                
+                # Cargar JSON con detección de encoding
                 data = None
                 for enc in ['utf-8', 'latin-1', 'cp1252']:
                     try:
-                        with open(base_path, 'r', encoding=enc) as f:
+                        with open(ruta_json, 'r', encoding=enc) as f:
                             data = json.load(f)
                             break
                     except Exception:
                         continue
 
-                if data is None:
-                    try:
-                        with open(base_path, 'r', encoding='utf-8') as f:
-                            data = json.load(f)
-                    except Exception as e:
-                        self.emit_fallo(resultados, rel_path, f"Error leyendo/parseando JSON: {e}")
-                        continue
+                if data is None or not isinstance(data, dict):
+                    continue
 
-                # Check if it is AEO
-                is_aeo = False
-                
-                def buscar_cod_procedimiento(obj):
-                    if isinstance(obj, dict):
-                        if str(obj.get('codProcedimiento', '')).strip() == '931001':
-                            return True
-                        for k, v in obj.items():
-                            if buscar_cod_procedimiento(v):
-                                return True
-                    elif isinstance(obj, list):
-                        for item in obj:
-                            if buscar_cod_procedimiento(item):
-                                return True
-                    return False
+                # Determinar si es un archivo CUV
+                # Es CUV si tiene CodigoUnicoValidacion o el nombre contiene 'cuv' o 'a-cuv' o 'a_cuv'
+                es_cuv = False
+                if "CodigoUnicoValidacion" in data or "codigoUnicoValidacion" in data or "cuv" in nombre_archivo.lower():
+                    es_cuv = True
 
-                if buscar_cod_procedimiento(data):
-                    is_aeo = True
+                if not es_cuv:
+                    continue
 
-                if is_aeo:
-                    aeo_files.append(rel_path)
-                    msg = f"Archivo {rel_path} -> <b>AEO (931001)</b>"
-                    self.progreso_actualizado.emit(f"<p style='color:{COLOR_SUCCESS};'>- {msg}</p>")
-                else:
-                    other_files.append(rel_path)
-                    msg = f"Archivo {rel_path} -> Terapia Física / Otro"
-                    self.progreso_actualizado.emit(f"<p style='color:{COLOR_DEFAULT};'>- {msg}</p>")
+                procesados += 1
+                modulo_actual = data.get("Modulo") or data.get("modulo")
 
-                resultados['exitosos'].append({"archivo": rel_path, "razon": f"Validado (AEO={is_aeo})"})
+                if modulo_actual == "NotaAjuste":
+                    ya_al_dia += 1
+                    # Asegurar que la clave sea 'Modulo' y no 'modulo'
+                    if "modulo" in data:
+                        del data["modulo"]
+                        data["Modulo"] = "NotaAjuste"
+                        with open(ruta_json, 'w', encoding='utf-8') as f:
+                            json.dump(data, f, indent=4, ensure_ascii=False)
+                    resultados['exitosos'].append({'archivo': rel_path, 'razon': "Ya tiene 'Modulo': 'NotaAjuste'"})
+                    self.progreso_actualizado.emit(
+                        f"<p style='color:{COLOR_DEFAULT};'>- {rel_path} ya contenía 'Modulo': 'NotaAjuste'</p>"
+                    )
+                    continue
 
-            # Report Summary
-            self.progreso_actualizado.emit("<br><b>--- RESUMEN DE VALIDACIÓN ---</b>")
-            self.progreso_actualizado.emit(f"<p style='color:{COLOR_SUCCESS};'><b>Total AEO encontrados: {len(aeo_files)}</b></p>")
-            for f in aeo_files:
-                self.progreso_actualizado.emit(f"<p style='color:{COLOR_SUCCESS};'>  - {f}</p>")
-            self.progreso_actualizado.emit(f"<p style='color:{COLOR_INFO};'>Total Terapia Física / Otros: {len(other_files)}</p>")
+                # Modificar a 'NotaAjuste'
+                if "modulo" in data:
+                    del data["modulo"]
+                data["Modulo"] = "NotaAjuste"
+
+                try:
+                    with open(ruta_json, 'w', encoding='utf-8') as f:
+                        json.dump(data, f, indent=4, ensure_ascii=False)
+
+                    modificados += 1
+                    mensaje = f"CUV actualizado: {rel_path} ('Modulo': '{modulo_actual}' -> <b>'NotaAjuste'</b>)"
+                    resultados['exitosos'].append({'archivo': rel_path, 'razon': mensaje})
+                    self.progreso_actualizado.emit(f"<p style='color:{COLOR_SUCCESS};'>- {mensaje}</p>")
+                except Exception as e:
+                    self.emit_fallo(resultados, rel_path, f"Error al guardar archivo JSON: {e}")
+
+            if procesados == 0:
+                self.progreso_actualizado.emit(
+                    f"<p style='color:{COLOR_WARNING};'>No se encontraron archivos CUV JSON (que contengan 'CodigoUnicoValidacion' o nombre con 'cuv').</p>"
+                )
+            else:
+                self.progreso_actualizado.emit(
+                    f"<br><p style='color:{COLOR_SUCCESS}; font-size:13px;'><b>[RESUMEN CUV NOTAAJUSTE]</b>: {procesados} archivos CUV identificados ({modificados} modificados a 'NotaAjuste', {ya_al_dia} ya tenían el valor correcto).</p>"
+                )
 
         except Exception as e:
-            self.emit_fallo(resultados, "CRÍTICO", f"Error inesperado al validar AEO: {e}")
+            self.emit_fallo(resultados, "CRÍTICO", f"Error inesperado en CUV NotaAjuste: {e}")
 
         self.proceso_finalizado.emit(resultados)
+
 

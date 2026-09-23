@@ -17,11 +17,14 @@ class UnirSoportesWorker(QObject):
     proceso_finalizado = Signal(dict)
     barra_progreso_actualizada = Signal(float)
 
-    def __init__(self, ruta_carpeta_raiz, modo, solo_soportes=False):
+    def __init__(self, ruta_carpeta_raiz, modo, solo_soportes=False, filtro_facturas=None, modo_proforma=False, ruta_poder=None):
         super().__init__()
         self.ruta_carpeta_raiz = ruta_carpeta_raiz
         self.modo = modo
         self.solo_soportes = solo_soportes
+        self.filtro_facturas = filtro_facturas or []
+        self.modo_proforma = modo_proforma
+        self.ruta_poder = ruta_poder
         self.esta_cancelado = False
         # Paleta de colores para logs HTML
         self.color_texto = "#ecf0f1"
@@ -45,6 +48,52 @@ class UnirSoportesWorker(QObject):
             self.proceso_finalizado.emit(resultados)
             return
 
+        # Aplicar filtro de facturas si se proporcionó
+        if self.filtro_facturas and len(self.filtro_facturas) > 0:
+            terminos_filtro = set()
+            for f in self.filtro_facturas:
+                t = f.strip().upper()
+                if t:
+                    terminos_filtro.add(t)
+                    m_num = re.search(r'\d+', t)
+                    if m_num:
+                        terminos_filtro.add(m_num.group())
+
+            subcarpetas_filtradas = []
+            for sc in subcarpetas:
+                nom_base = os.path.basename(sc).upper()
+                coincide = False
+                for t in terminos_filtro:
+                    if t in nom_base:
+                        coincide = True
+                        break
+                if not coincide:
+                    m_dig = re.search(r'\d+', nom_base)
+                    if m_dig and m_dig.group() in terminos_filtro:
+                        coincide = True
+                if not coincide:
+                    try:
+                        for a in os.listdir(sc):
+                            a_up = a.upper()
+                            for t in terminos_filtro:
+                                if t in a_up:
+                                    coincide = True
+                                    break
+                            if coincide:
+                                break
+                    except Exception:
+                        pass
+                if coincide:
+                    subcarpetas_filtradas.append(sc)
+
+            if not subcarpetas_filtradas:
+                mensaje = f"Ninguna subcarpeta coincidió con el filtro de facturas ({len(self.filtro_facturas)} especificadas)."
+                resultados['fallidos'].append({"carpeta": "Filtro", "razon": mensaje})
+                self.proceso_finalizado.emit(resultados)
+                return
+
+            subcarpetas = subcarpetas_filtradas
+
         total_carpetas = len(subcarpetas)
         for i, ruta_carpeta in enumerate(subcarpetas):
             if self.esta_cancelado:
@@ -65,7 +114,10 @@ class UnirSoportesWorker(QObject):
         """Refactorizado para procesar una carpeta y devolver el resultado como HTML."""
         try:
             if self.modo == "ADRES":
-                self._procesar_carpeta_adres(ruta_carpeta, nombre_carpeta, resultados)
+                if self.modo_proforma:
+                    self._procesar_carpeta_adres_proforma(ruta_carpeta, nombre_carpeta, resultados)
+                else:
+                    self._procesar_carpeta_adres(ruta_carpeta, nombre_carpeta, resultados)
             else:  # "Aseguradoras"
                 self._procesar_carpeta_aseguradoras(ruta_carpeta, nombre_carpeta, resultados)
         except Exception as e:
@@ -277,4 +329,142 @@ class UnirSoportesWorker(QObject):
 
         except Exception as e:
             razon = f"Error crítico al intentar unir los PDFs en modo ADRES: {e}"
+            resultados['fallidos'].append({"carpeta": nombre_carpeta, "razon": razon})
+
+    def _procesar_carpeta_adres_proforma(self, ruta_carpeta, nombre_carpeta, resultados):
+        """
+        Procesa una única carpeta según el Modo Proforma de ADRES:
+        Orden de unión:
+        1. Proforma o Recurso de Reposición (dentro de la carpeta de la factura)
+        2. Poder.pdf (archivo único proporcionado por el usuario)
+        3. Respuesta de la Glosa
+        4. Epicrisis y demás soportes
+        """
+        if not self.ruta_poder or not os.path.isfile(self.ruta_poder):
+            resultados['fallidos'].append({
+                "carpeta": nombre_carpeta,
+                "razon": "Modo Proforma: No se ha especificado un archivo 'Poder.pdf' válido o no existe."
+            })
+            return
+
+        archivos_pdf = gestor_archivos.obtener_archivos_pdf(ruta_carpeta)
+        if not archivos_pdf:
+            return
+
+        # 1. Buscar Proforma o Recurso de Reposición
+        ruta_proforma = None
+        for f in archivos_pdf:
+            f_low = f.lower()
+            if any(k in f_low for k in ['proforma', 'recurso', 'reposicion', 'reposición']):
+                ruta_proforma = os.path.join(ruta_carpeta, f)
+                break
+
+        if not ruta_proforma:
+            resultados['fallidos'].append({
+                "carpeta": nombre_carpeta,
+                "razon": "Modo Proforma ADRES: No se encontró archivo de Proforma o Recurso de Reposición."
+            })
+            return
+
+        # 2. Identificar Documentos ADRES
+        documentos = identificador_archivos.identificar_documentos_adres(archivos_pdf, ruta_carpeta)
+        epicrisis = documentos['epicrisis']
+        respuesta_glosa = documentos['respuesta_glosa']
+        soportes = documentos['soportes']
+
+        # Si respuesta_glosa no fue detectada con el patrón primario, buscar alternativos
+        if not respuesta_glosa:
+            for f in archivos_pdf:
+                fp = os.path.join(ruta_carpeta, f)
+                if fp == ruta_proforma or (epicrisis and fp == epicrisis['path']):
+                    continue
+                f_up = f.upper()
+                if not f_up.endswith('_FACTURA.PDF') and not f_up.endswith('_FACOSTE.PDF') and not f_up.endswith('_EPICRIS.PDF'):
+                    if re.match(r'^[A-Z]+\d+\.pdf$', f, re.IGNORECASE) or 'GLOSA' in f_up or 'RESP' in f_up:
+                        respuesta_glosa = {'path': fp}
+                        break
+
+        if not epicrisis:
+            resultados['fallidos'].append({
+                "carpeta": nombre_carpeta,
+                "razon": "Modo Proforma ADRES: No se encontró el archivo de Epicrisis (archivo destino)."
+            })
+            return
+
+        if not respuesta_glosa:
+            resultados['fallidos'].append({
+                "carpeta": nombre_carpeta,
+                "razon": "Modo Proforma ADRES: No se encontró la Respuesta de Glosa."
+            })
+            return
+
+        # Validación si la Proforma ya fue unida a la Epicrisis
+        try:
+            if procesador_pdf.verificar_fusion_por_contenido(
+                ruta_pdf_destino=epicrisis['path'],
+                ruta_pdf_fuente=ruta_proforma
+            ):
+                mensaje = "Validación correcta. La Proforma / Recurso ya parece estar unida a la Epicrisis."
+                resultados['exitosos'].append({"carpeta": nombre_carpeta, "razon": mensaje})
+                return
+        except Exception:
+            pass
+
+        # Excluir de soportes adicionales los archivos ya seleccionados
+        soportes_adicionales = [
+            s for s in soportes
+            if s != ruta_proforma and s != respuesta_glosa['path'] and s != epicrisis['path']
+        ]
+        soportes_adicionales.sort()
+
+        try:
+            escritor = procesador_pdf.pypdf.PdfWriter()
+
+            # 1° Proforma o Recurso de Reposición
+            lector_proforma = procesador_pdf.pypdf.PdfReader(ruta_proforma)
+            for pagina in lector_proforma.pages:
+                escritor.add_page(pagina)
+
+            # 2° Poder.pdf
+            lector_poder = procesador_pdf.pypdf.PdfReader(self.ruta_poder)
+            for pagina in lector_poder.pages:
+                escritor.add_page(pagina)
+
+            # 3° Respuesta de la Glosa
+            lector_respuesta = procesador_pdf.pypdf.PdfReader(respuesta_glosa['path'])
+            for pagina in lector_respuesta.pages:
+                escritor.add_page(pagina)
+
+            # 4° Epicrisis
+            lector_epicrisis = procesador_pdf.pypdf.PdfReader(epicrisis['path'])
+            for pagina in lector_epicrisis.pages:
+                escritor.add_page(pagina)
+
+            # 5° Soportes adicionales (SOAT, exámenes, etc.)
+            for ruta_sop in soportes_adicionales:
+                lector_sop = procesador_pdf.pypdf.PdfReader(ruta_sop)
+                for pagina in lector_sop.pages:
+                    escritor.add_page(pagina)
+
+            # Guardar en archivo temporal y reemplazar de forma atómica
+            ruta_salida = procesador_pdf.normalizar_ruta_pdf(epicrisis['path'])
+            ruta_temp = ruta_salida + ".temp_proforma.pdf"
+            with open(ruta_temp, 'wb') as archivo_salida:
+                escritor.write(archivo_salida)
+
+            if os.path.exists(ruta_salida):
+                try:
+                    os.remove(ruta_salida)
+                except Exception:
+                    pass
+            os.rename(ruta_temp, ruta_salida)
+
+            mensaje = (
+                f"¡Unión Proforma ADRES exitosa! Orden: Proforma + Poder + Respuesta + Epicrisis + "
+                f"{len(soportes_adicionales)} soporte(s) en '{os.path.basename(ruta_salida)}'."
+            )
+            resultados['exitosos'].append({"carpeta": nombre_carpeta, "razon": mensaje})
+
+        except Exception as e:
+            razon = f"Error crítico al intentar unir los PDFs en Modo Proforma: {e}"
             resultados['fallidos'].append({"carpeta": nombre_carpeta, "razon": razon})

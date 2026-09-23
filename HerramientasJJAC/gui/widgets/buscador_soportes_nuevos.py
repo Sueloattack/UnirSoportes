@@ -2,7 +2,7 @@
 import sys
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QGroupBox, QLabel, QLineEdit,
                                QPushButton, QTextEdit, QMessageBox, QTextBrowser, QFileDialog, QHBoxLayout,
-                               QCheckBox)
+                               QCheckBox, QProgressBar)
 from PySide6.QtCore import QThread, Qt
 
 from logica.workers.buscador_soportes_nuevos_logic import BuscadorSoportesNuevosWorker
@@ -96,6 +96,22 @@ class BuscadorSoportesNuevosWidget(QWidget):
         botones_layout.addWidget(self.btn_detener)
         layout_principal.addLayout(botones_layout)
 
+        # Barra de progreso y etiqueta de estado
+        layout_progreso = QVBoxLayout()
+        layout_progreso.setSpacing(4)
+
+        self.label_progreso = QLabel("Esperando para iniciar...")
+        self.label_progreso.setStyleSheet("color: #ecf0f1; font-size: 11px;")
+        layout_progreso.addWidget(self.label_progreso)
+
+        self.barra_progreso = QProgressBar()
+        self.barra_progreso.setValue(0)
+        self.barra_progreso.setTextVisible(True)
+        self.barra_progreso.setFixedHeight(22)
+        layout_progreso.addWidget(self.barra_progreso)
+
+        layout_principal.addLayout(layout_progreso)
+
         group_results = QGroupBox("2. Resultados")
         layout_results = QVBoxLayout(group_results)
         self.log_viewer = QTextBrowser()
@@ -181,7 +197,9 @@ class BuscadorSoportesNuevosWidget(QWidget):
         self.cancelacion_solicitada = False
         self._actualizar_estado_ejecucion(True)
         self.log_viewer.clear()
-        self.log_viewer.append("Iniciando proceso...")
+        self.log_viewer.append("<b>Iniciando búsqueda de soportes (NU)...</b>")
+        self.barra_progreso.setValue(0)
+        self.label_progreso.setText("Iniciando proceso...")
         
         self.thread = QThread()
         self.worker = BuscadorSoportesNuevosWorker(
@@ -195,6 +213,7 @@ class BuscadorSoportesNuevosWidget(QWidget):
         self.worker.moveToThread(self.thread)
         
         self.worker.log_generado.connect(self.actualizar_log)
+        self.worker.progreso_actualizado.connect(self.actualizar_progreso)
         self.worker.proceso_finalizado.connect(self.finalizar_proceso)
         self.thread.started.connect(self.worker.ejecutar)
         
@@ -206,7 +225,12 @@ class BuscadorSoportesNuevosWidget(QWidget):
         self.cancelacion_solicitada = True
         self.btn_detener.setEnabled(False)
         self.log_viewer.append("<b>Solicitando cancelación...</b>")
+        self.label_progreso.setText("Cancelando...")
         self.worker.cancelar()
+
+    def actualizar_progreso(self, mensaje: str, porcentaje: float):
+        self.label_progreso.setText(mensaje)
+        self.barra_progreso.setValue(int(porcentaje))
 
     def actualizar_log(self, mensaje_html: str):
         self.log_viewer.append(mensaje_html)
@@ -214,8 +238,11 @@ class BuscadorSoportesNuevosWidget(QWidget):
     def finalizar_proceso(self):
         if self.cancelacion_solicitada:
             self.log_viewer.append("<b>Proceso detenido por el usuario.</b>")
+            self.label_progreso.setText("Búsqueda cancelada.")
         else:
             self.log_viewer.append("<b>Proceso finalizado.</b>")
+            self.label_progreso.setText("Búsqueda completada.")
+            self.barra_progreso.setValue(100)
         self._actualizar_estado_ejecucion(False)
         self.thread.quit()
         self.thread.wait()
