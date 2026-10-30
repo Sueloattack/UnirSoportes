@@ -29,6 +29,7 @@ from gui.widgets.epicrisis_adres import EpicrisisAdresWidget
 from gui.widgets.respuesta_glosas_salud_total import RespuestaGlosasSaludTotalWidget
 from gui.widgets.funcionalidades_previ import FuncionalidadesPreviWidget
 from gui.widgets.duplicador_archivos import DuplicadorArchivosWidget
+from gui.widgets.proformas_dp import ProformasDPWidget
 
 
 class VentanaPrincipal(QMainWindow):
@@ -190,6 +191,7 @@ class VentanaPrincipal(QMainWindow):
         self._add_widget(cat_procesamiento, "Furips ADRES", "FA", "widgets.furips_adres", "FuripsAdresWidget", "📄")
         self._add_widget(cat_procesamiento, "Epicrisis ADRES", "EA", "widgets.epicrisis_adres", "EpicrisisAdresWidget", "🏥")
         self._add_widget(cat_procesamiento, "Glosas Salud Total", "GST", "widgets.respuesta_glosas_salud_total", "RespuestaGlosasSaludTotalWidget", "📊")
+        self._add_widget(cat_procesamiento, "Proformas y DP", "PDP", "widgets.proformas_dp", "ProformasDPWidget", "📝")
 
         # 2. Categoría Organización
         cat_organizacion = self._add_category("ORGANIZACIÓN")

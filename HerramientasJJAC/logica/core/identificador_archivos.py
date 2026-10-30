@@ -7,10 +7,13 @@ import os
 # Patrones para Modo Aseguradoras
 PATRON_CARTA = re.compile(r"(?:[a-zA-Z0-9]+[_-])?([A-Z]+)[_-](\d+)[_-].*\.pdf", re.IGNORECASE)
 
+# Series válidas para facturas institucionales
+SERIES_FACTURA = r"FECR|FCR|COEX|FERR|FERD"
+
 # Patrones compartidos (Respuesta)
-PATRON_RESPUESTA_VERIFICABLE = re.compile(r"([A-Z]+)_?(\d+)\.pdf", re.IGNORECASE)
-PATRON_RESPUESTA_GLOSA_REP = re.compile(r"GLOSA_REP\d*\.pdf", re.IGNORECASE)
-PATRON_RESPUESTA_GLOSA_NUEVO = re.compile(r"resp_glosa\.pdf", re.IGNORECASE)
+PATRON_RESPUESTA_VERIFICABLE = re.compile(rf"^({SERIES_FACTURA})[_\s]*(\d+)\.pdf$", re.IGNORECASE)
+PATRON_RESPUESTA_GLOSA_REP = re.compile(r"^GLOSA_REP\d*\.pdf$", re.IGNORECASE)
+PATRON_RESPUESTA_GLOSA_NUEVO = re.compile(r"^resp_glosa\.pdf$", re.IGNORECASE)
 
 # Patrones específicos para Modo ADRES
 PATRON_ADRES_EPICRISIS = re.compile(r"\d+_[A-Z]+\d+_EPICRIS(?:IS)?\.pdf", re.IGNORECASE)
@@ -46,33 +49,51 @@ def identificar_documentos_aseguradoras(archivos_pdf, ruta_carpeta):
                     archivos_reclamados.add(nombre_archivo)
                     continue
 
-    # Ahora buscamos la respuesta, para no confundir con carta
-    for nombre_archivo in archivos_pdf:
-        if nombre_archivo in archivos_reclamados:
-            continue
-            
-        if PATRON_RESPUESTA_GLOSA_NUEVO.match(nombre_archivo):
-            if not resultados['respuesta_glosa']:
+    # Segunda pasada: Identificar Respuesta de Glosa
+    # Prioridad 1: Si se identificó la Carta Glosa, buscar primero la respuesta que coincida exactamente con su serie y número
+    if resultados['carta_glosa']:
+        c_serie = resultados['carta_glosa']['serie']
+        c_num = resultados['carta_glosa']['numero']
+        patron_exacto = re.compile(rf"^{re.escape(c_serie)}[_\s]*{re.escape(c_num)}\.pdf$", re.IGNORECASE)
+        for nombre_archivo in archivos_pdf:
+            if nombre_archivo in archivos_reclamados:
+                continue
+            if patron_exacto.match(nombre_archivo):
+                resultados['respuesta_glosa'] = {
+                    'path': os.path.join(ruta_carpeta, nombre_archivo),
+                    'type': 'VERIFICABLE',
+                    'serie': c_serie.upper(),
+                    'numero': c_num
+                }
+                archivos_reclamados.add(nombre_archivo)
+                break
+
+    # Prioridad 2: Si no se encontró por coincidencia exacta con la carta, buscar por patrones estándar de respuesta
+    if not resultados['respuesta_glosa']:
+        for nombre_archivo in archivos_pdf:
+            if nombre_archivo in archivos_reclamados:
+                continue
+                
+            if PATRON_RESPUESTA_GLOSA_NUEVO.match(nombre_archivo):
                 resultados['respuesta_glosa'] = {'path': os.path.join(ruta_carpeta, nombre_archivo), 'type': 'RESP_GLOSA'}
                 archivos_reclamados.add(nombre_archivo)
-                continue
+                break
 
-        match_resp_verificable = PATRON_RESPUESTA_VERIFICABLE.match(nombre_archivo)
-        if match_resp_verificable:
-            if not resultados['respuesta_glosa']:
+            match_resp_verificable = PATRON_RESPUESTA_VERIFICABLE.match(nombre_archivo)
+            if match_resp_verificable:
                 resultados['respuesta_glosa'] = {
-                    'path': os.path.join(ruta_carpeta, nombre_archivo), 'type': 'VERIFICABLE',
+                    'path': os.path.join(ruta_carpeta, nombre_archivo),
+                    'type': 'VERIFICABLE',
                     'serie': match_resp_verificable.group(1).upper(),
                     'numero': match_resp_verificable.group(2)
                 }
                 archivos_reclamados.add(nombre_archivo)
-                continue
+                break
 
-        if PATRON_RESPUESTA_GLOSA_REP.match(nombre_archivo):
-            if not resultados['respuesta_glosa']:
+            if PATRON_RESPUESTA_GLOSA_REP.match(nombre_archivo):
                 resultados['respuesta_glosa'] = {'path': os.path.join(ruta_carpeta, nombre_archivo), 'type': 'GLOSA_REP'}
                 archivos_reclamados.add(nombre_archivo)
-                continue
+                break
     
     # Lo que no fue reclamado es un soporte
     for nombre_archivo in archivos_pdf:

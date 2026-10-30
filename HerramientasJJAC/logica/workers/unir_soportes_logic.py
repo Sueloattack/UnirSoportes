@@ -192,9 +192,15 @@ class UnirSoportesWorker(QObject):
             return
             
         if respuesta_glosa['type'] == 'VERIFICABLE':
-            if (carta_glosa['serie'] != respuesta_glosa['serie'] or
-                carta_glosa['numero'] != respuesta_glosa['numero']):
-                razon = f"Discrepancia Serie/Número. Carta: {carta_glosa['serie']}-{carta_glosa['numero']}, Respuesta: {respuesta_glosa['serie']}-{respuesta_glosa['numero']}"
+            serie_carta = carta_glosa['serie'].upper()
+            serie_resp = respuesta_glosa['serie'].upper()
+            num_carta = str(carta_glosa['numero'])
+            num_resp = str(respuesta_glosa['numero'])
+
+            series_compatibles = (serie_carta == serie_resp) or (serie_carta in ('FECR', 'FCR') and serie_resp in ('FECR', 'FCR'))
+
+            if not series_compatibles or num_carta != num_resp:
+                razon = f"Discrepancia Serie/Número. Carta: {serie_carta}-{num_carta}, Respuesta: {serie_resp}-{num_resp}"
                 resultados['fallidos'].append({"carpeta": nombre_carpeta, "razon": razon})
                 return
                 
