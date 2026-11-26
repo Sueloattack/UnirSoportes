@@ -48,8 +48,11 @@ class RenombradorWidget(QWidget):
         self.boton_sura_arl = QPushButton("SURA-ARL")
         self.boton_json = QPushButton("JSON")
         self.boton_json_cascada = QPushButton("JSON Cascada/Carpetas")
-        self.boton_validar_mundial = QPushButton("Validar Modo Mundial")
+        self.boton_solo_cascada = QPushButton("Solo Cascada JSON")
         self.boton_cuv_nota_ajuste = QPushButton("CUV NotaAjuste")
+        self.boton_validar_mundial = QPushButton("Validar Modo Mundial")
+
+        self.boton_solo_cascada.setToolTip("Formatea en cascada (indent=4) todos los archivos .json de la carpeta seleccionada sin moverlos ni renombrarlos.")
 
         self.botones_modo = {
             'activa': self.boton_activa,
@@ -59,6 +62,7 @@ class RenombradorWidget(QWidget):
             'sura-arl': self.boton_sura_arl,
             'json': self.boton_json,
             'json_cascada': self.boton_json_cascada,
+            'solo_cascada': self.boton_solo_cascada,
             'validar_mundial': self.boton_validar_mundial,
             'cuv_nota_ajuste': self.boton_cuv_nota_ajuste,
         }
@@ -69,6 +73,7 @@ class RenombradorWidget(QWidget):
         self.boton_sura_arl.clicked.connect(lambda: self.iniciar_proceso('sura-arl'))
         self.boton_json.clicked.connect(lambda: self.iniciar_proceso('json'))
         self.boton_json_cascada.clicked.connect(lambda: self.iniciar_proceso('json_cascada'))
+        self.boton_solo_cascada.clicked.connect(lambda: self.iniciar_proceso('solo_cascada'))
         self.boton_validar_mundial.clicked.connect(lambda: self.iniciar_proceso('validar_mundial'))
         self.boton_cuv_nota_ajuste.clicked.connect(lambda: self.iniciar_proceso('cuv_nota_ajuste'))
 
@@ -81,8 +86,11 @@ class RenombradorWidget(QWidget):
         # Fila 1
         layout_acciones.addWidget(self.boton_json, 1, 0)
         layout_acciones.addWidget(self.boton_json_cascada, 1, 1)
-        layout_acciones.addWidget(self.boton_validar_mundial, 1, 2)
+        layout_acciones.addWidget(self.boton_solo_cascada, 1, 2)
         layout_acciones.addWidget(self.boton_cuv_nota_ajuste, 1, 3)
+
+        # Fila 2
+        layout_acciones.addWidget(self.boton_validar_mundial, 2, 0, 1, 4)
 
         grupo_acciones.setLayout(layout_acciones)
         layout_principal.addWidget(grupo_acciones)

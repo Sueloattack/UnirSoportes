@@ -370,7 +370,8 @@ class PanelAyudaWidget(QWidget):
                 ("Botón 'Devolución'", "Aplica el prefijo y formato reglamentario a cartas y documentos de devolución."),
                 ("Botón 'Glosa'", "Renombra documentos de respuesta u objeción de glosa de forma uniforme."),
                 ("Botón 'SURA-ARL'", "Estandariza los nombres de archivo según los requerimientos de la plataforma SURA ARL."),
-                ("Botones 'JSON' y 'JSON Cascada'", "Renombra lotes de archivos JSON de interoperabilidad y procesa árboles de subcarpetas en cascada."),
+                ("Botones 'JSON' y 'JSON Cascada'", "Renombra lotes de archivos JSON de interoperabilidad y organiza en subcarpetas."),
+                ("Botón 'Solo Cascada JSON'", "Formatea en cascada (indent=4) todos los archivos JSON de la carpeta seleccionada y sus subcarpetas, sin cambiarles el nombre ni moverlos a otras carpetas."),
                 ("Botón 'Validar Modo Mundial'", "Inspección inteligente de cartas glosa de Seguros Mundial: distingue método nuevo (radicación 037 ej: CMVIQ037...) vs método antiguo (034 ej: RIQ034...), clasifica automáticamente si la glosa es Parcial, Total o Devolución, separa las cartas en carpetas independientes y genera un reporte Excel detallado."),
                 ("Botón 'CUV NotaAjuste'", "Abre y edita archivos de interoperabilidad '-cuv.json', localizando la etiqueta 'modulo' y cambiando su contenido a 'NotaAjuste'.")
             ],

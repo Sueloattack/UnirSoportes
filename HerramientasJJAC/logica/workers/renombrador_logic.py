@@ -42,6 +42,8 @@ class RenombradorWorker(QObject):
             self.renombrar_json_en_raiz()
         elif self.modo == 'json_cascada':
             self.procesar_json_cascada_y_carpetas()
+        elif self.modo == 'solo_cascada':
+            self.procesar_solo_cascada_json()
         elif self.modo == 'validar_mundial':
             self.validar_modo_mundial()
         elif self.modo == 'cuv_nota_ajuste':
@@ -322,6 +324,11 @@ class RenombradorWorker(QObject):
                     base_jsons.append(filepath)
 
             self.progreso_actualizado.emit(f"<p style='color:{COLOR_INFO};'>Se encontraron {len(base_jsons)} JSONs base y {len(results_jsons)} JSONs de resultados (recursivo).</p>")
+            if len(results_jsons) == 0 and len(base_jsons) > 0:
+                self.progreso_actualizado.emit(
+                    f"<p style='color:{COLOR_WARNING};'><b>Nota:</b> No se detectaron archivos de resultados ('resultadosmsps_...'). "
+                    f"Si buscas formatear en cascada los archivos JSON sin renombrarlos ni colocarlos en subcarpetas, usa la opción <b>'Solo Cascada JSON'</b>.</p>"
+                )
 
             for base_path in base_jsons:
                 if self.esta_cancelado:
@@ -449,6 +456,88 @@ class RenombradorWorker(QObject):
 
         except Exception as e:
             self.emit_fallo(resultados, "CRÍTICO", f"Error inesperado en cascada JSON: {e}")
+
+        self.proceso_finalizado.emit(resultados)
+
+    def procesar_solo_cascada_json(self):
+        """Formatea en cascada (indent=4) todos los archivos .json encontrados en la ruta seleccionada
+        y sus subcarpetas, sin cambiarles el nombre ni moverlos a otras carpetas."""
+        import json
+        resultados = {'exitosos': [], 'fallidos': []}
+        try:
+            if not os.path.isdir(self.ruta_carpeta_raiz):
+                self.emit_fallo(resultados, "N/A", "La ruta seleccionada no existe o no es un directorio.")
+                self.proceso_finalizado.emit(resultados)
+                return
+
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_INFO};'>Buscando archivos JSON en: {self.ruta_carpeta_raiz} (modo Solo Cascada / In Situ)...</p>"
+            )
+
+            archivos_candidatos = []
+            for root, dirs, files in os.walk(self.ruta_carpeta_raiz):
+                if self.esta_cancelado:
+                    break
+                for f in files:
+                    if f.lower().endswith('.json'):
+                        archivos_candidatos.append(os.path.join(root, f))
+
+            if not archivos_candidatos:
+                self.emit_fallo(resultados, "N/A", "No se encontraron archivos .json en la carpeta raíz ni en subcarpetas.", 'warning')
+                self.proceso_finalizado.emit(resultados)
+                return
+
+            total = len(archivos_candidatos)
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_DEFAULT};'>Se encontraron <b>{total}</b> archivo(s) JSON para formatear en cascada (sin mover ni renombrar).</p>"
+            )
+
+            procesados = 0
+            for ruta_json in archivos_candidatos:
+                if self.esta_cancelado:
+                    break
+
+                nombre_archivo = os.path.basename(ruta_json)
+                rel_path = os.path.relpath(ruta_json, self.ruta_carpeta_raiz)
+
+                data = None
+                for enc in ['utf-8', 'utf-8-sig', 'latin-1', 'cp1252']:
+                    try:
+                        with open(ruta_json, 'r', encoding=enc) as f:
+                            data = json.load(f)
+                            break
+                    except Exception:
+                        continue
+
+                if data is None:
+                    try:
+                        with open(ruta_json, 'r', encoding='utf-8') as f:
+                            data = json.load(f)
+                    except Exception as e:
+                        self.emit_fallo(resultados, rel_path, f"Error leyendo o parseando JSON: {e}")
+                        continue
+
+                try:
+                    with open(ruta_json, 'w', encoding='utf-8') as f:
+                        json.dump(data, f, indent=4, ensure_ascii=False)
+
+                    procesados += 1
+                    mensaje = f"JSON formateado en cascada: {nombre_archivo}"
+                    resultados['exitosos'].append({'archivo': rel_path, 'razon': mensaje})
+                    if total <= 50 or procesados % 10 == 0 or procesados == total:
+                        self.progreso_actualizado.emit(f"<p style='color:{COLOR_SUCCESS};'>- ({procesados}/{total}) {rel_path}</p>")
+                except Exception as e:
+                    self.emit_fallo(resultados, rel_path, f"Error al guardar archivo JSON: {e}")
+
+            if self.esta_cancelado:
+                self.progreso_actualizado.emit(f"<p style='color:{COLOR_WARNING};'>Proceso cancelado por el usuario.</p>")
+            else:
+                self.progreso_actualizado.emit(
+                    f"<br><p style='color:{COLOR_SUCCESS}; font-size:13px;'><b>[RESUMEN SOLO CASCADA]</b>: Se formatearon con éxito <b>{procesados}</b> de <b>{total}</b> archivo(s) JSON en cascada (indent=4) sin mover ni renombrar.</p>"
+                )
+
+        except Exception as e:
+            self.emit_fallo(resultados, "CRÍTICO", f"Error inesperado en Solo Cascada JSON: {e}")
 
         self.proceso_finalizado.emit(resultados)
 

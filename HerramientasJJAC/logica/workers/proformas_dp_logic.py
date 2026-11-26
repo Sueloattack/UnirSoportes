@@ -185,7 +185,14 @@ def cargar_excel_tabla(ruta_excel: str, columnas: dict, hoja: str = None):
             if len(mapa) == len(columnas):
                 filas = []
                 for r in range(fila + 1, ws.max_row + 1):
-                    fila_datos = {clave: val(r, col) for clave, col in mapa.items()}
+                    fila_datos = {}
+                    for c in range(1, ws.max_column + 1):
+                        nom_col = normalizar(val(fila, c))
+                        if nom_col:
+                            fila_datos[nom_col] = val(r, c)
+                    for clave, col in mapa.items():
+                        if clave not in fila_datos:
+                            fila_datos[clave] = val(r, col)
                     if any(v not in (None, "") for v in fila_datos.values()):
                         filas.append(fila_datos)
                 return filas, f"hoja '{ws.title}', fila {fila}"
@@ -194,19 +201,19 @@ def cargar_excel_tabla(ruta_excel: str, columnas: dict, hoja: str = None):
 
 
 COLUMNAS_PROFORMA = {
-    "factura": ["numero de factura", "n de factura", "nro de factura", "no de factura"],
-    "radicacion": ["numero de radicacion", "n de radicacion", "nro de radicacion"],
-    "valor": ["valor glosado"],
-    "paquete": ["paquete"],
+    "factura": ["numero de factura", "n de factura", "nro de factura", "no de factura", "factura*"],
+    "radicacion": ["numero de radicacion", "n de radicacion", "nro de radicacion", "radicacion*", "radicado*"],
+    "valor": ["valor glosado", "valor glosa", "valor obj*", "valor g adres*", "valor total*"],
+    "paquete": ["paquete*", "numero de paquete*", "numero paquete*", "nro paquete*"],
 }
 
 COLUMNAS_DP = {
-    "nit": ["nit"],
-    "paciente": ["nombre paciente"],
-    "fecha_accidente": ["fecha accidente transito", "fecha accidente"],
-    "factura": ["factura"],
+    "nit": ["nit*", "aseguradora*", "entidad*", "compania*", "tercero*"],
+    "paciente": ["nombre paciente", "paciente*"],
+    "fecha_accidente": ["fecha accidente transito", "fecha accidente*", "fecha evento*"],
+    "factura": ["factura*", "numero factura*", "nro factura*"],
     "motivo": ["motivo obejcion", "motivo objecion", "motivo obj*", "motivo obe*"],
-    "fecha_notif": ["fecha notificacion erp"],
+    "fecha_notif": ["fecha notificacion erp", "fecha notificacion*", "fecha notif*"],
 }
 
 
@@ -215,7 +222,7 @@ COLUMNAS_DP = {
 # ----------------------------------------------------------------------
 def reemplazar_en_parrafo(parrafo, patron: str, nuevo: str, flags=0) -> int:
     """Reemplaza `patron` (regex) aunque el texto esté partido en varios runs.
-    Conserva el formato del run donde empieza la coincidencia."""
+    Conserva el formato del run donde empieza la coincidencia y soporta backreferences expand()."""
     total = 0
     while True:
         runs = parrafo.runs
@@ -225,6 +232,10 @@ def reemplazar_en_parrafo(parrafo, patron: str, nuevo: str, flags=0) -> int:
         if not m or m.start() == m.end():
             break
         ini, fin = m.span()
+        try:
+            texto_reemplazo = m.expand(nuevo)
+        except Exception:
+            texto_reemplazo = nuevo
         pos = 0
         primero = True
         for run, t in zip(runs, textos):
@@ -235,12 +246,12 @@ def reemplazar_en_parrafo(parrafo, patron: str, nuevo: str, flags=0) -> int:
             a = max(ini, r_ini) - r_ini
             b = min(fin, r_fin) - r_ini
             if primero:
-                run.text = t[:a] + nuevo + t[b:]
+                run.text = t[:a] + texto_reemplazo + t[b:]
                 primero = False
             else:
                 run.text = t[:a] + t[b:]
         total += 1
-        if nuevo and re.search(patron, nuevo, flags):
+        if nuevo and re.search(patron, texto_reemplazo, flags):
             break  # evita bucles infinitos si el nuevo texto vuelve a coincidir
     return total
 
@@ -295,6 +306,72 @@ def _nombre_aseguradora(nit_valor) -> tuple:
     return n, corto
 
 
+def es_motivo_valido(motivo: str) -> bool:
+    """Valida si el texto corresponde a un motivo real de glosa/objeción y no al nombre o iniciales de un auditor."""
+    if not motivo:
+        return False
+    m = str(motivo).strip()
+    palabras = m.split()
+    if len(palabras) <= 2 and len(m) < 25:
+        return False
+    if len(m) >= 20:
+        return True
+    return False
+
+
+RAMOS_DESCARTAR = {
+    "SOAT", "ECAT", "POS", "NO POS", "PARTICULAR", "CONTRIBUTIVO", "SUBSIDIADO",
+    "DEVOLUCION", "GLOSA", "AUDITORIA", "NU", "R2", "R3", "SOLICITUD DE MATERIAL PROBATORIO",
+    "SOLICITUD DE MATERIAL  PROBATORIO", "DERECHO DE PETICION", "DP"
+}
+
+ASEGURADORAS_CONOCIDAS = [
+    "PREVISORA", "MUNDIAL", "COLPATRIA", "AXA", "ESTADO", "SOLIDARIA",
+    "SURAMERICANA", "SURA", "BOLIVAR", "EQUIDAD", "MAPFRE", "ALLIANZ",
+    "LIBERTY", "CHUBB", "POSITIVA", "SEGUROS"
+]
+
+def extraer_aseguradora_fila(fila: dict) -> tuple:
+    """Determina el nombre real de la aseguradora distinguiéndolo del número de NIT y descartando ramos."""
+    candidatos = []
+    # 1. Columnas de aseguradora/entidad prioritarias
+    for k in ["aseguradora", "entidad", "compania", "tercero", "nit"]:
+        v = str(fila.get(k) or "").strip()
+        if v and v not in candidatos:
+            candidatos.append(v)
+
+    # 2. Resto de valores de la fila
+    for v in fila.values():
+        s = str(v or "").strip()
+        if s and s not in candidatos:
+            candidatos.append(s)
+
+    # Paso A: Buscar si algún candidato coincide con una aseguradora conocida
+    for c in candidatos:
+        c_clean = c.replace(".", "").replace("-", "").strip()
+        if c_clean.isdigit():
+            continue
+        c_upper = c.upper().strip()
+        if c_upper in RAMOS_DESCARTAR:
+            continue
+        for patron in ASEGURADORAS_CONOCIDAS:
+            if patron in c_upper:
+                return _nombre_aseguradora(c)
+
+    # Paso B: Si no coincide con las conocidas, tomar el primer candidato que sea texto y no descarte
+    for c in candidatos:
+        c_clean = c.replace(".", "").replace("-", "").strip()
+        if c_clean.isdigit():
+            continue
+        c_upper = c.upper().strip()
+        if c_upper in RAMOS_DESCARTAR:
+            continue
+        if len(c_upper) >= 4 and not re.match(r"^\d{2}/\d{2}/\d{4}$", c_upper):
+            return _nombre_aseguradora(c)
+
+    return _nombre_aseguradora(candidatos[0] if candidatos else "LA PREVISORA")
+
+
 def _texto_motivo(motivo) -> str:
     t = re.sub(r"\s+", " ", str(motivo or "")).strip().strip('"“”«»').strip()
     if not t:
@@ -328,31 +405,34 @@ def _clasificar_y_reemplazar(t: str, texto_p: str, v: dict):
         return re.sub(r"[A-Z]{2,4}\s*\d{3,}", v["factura"], t)
     if re.fullmatch(r"\s*[A-Z\u00c1\u00c9\u00cd\u00d3\u00da\u00d1][A-Z\u00c1\u00c9\u00cd\u00d3\u00da\u00d1 ]{7,}\s*", t):
         return v["paciente"]
-    if len(t) > 25 and re.search(r"[\u201c\u00ab\"]", texto_p):
-        cierre = re.search(r"[\u201d\u00bb\"]+\s*$", t)
+    if len(t) > 25 and re.search(r'[\u201c\u00ab"]', texto_p):
+        cierre = re.search(r'[\u201d\u00bb"]+\s*$', t)
         return v["motivo"] + (cierre.group(0).strip() if cierre else "")
     return None
 
 
 def editar_word_dp(ruta_base: str, ruta_salida: str, datos: dict, quitar_resaltado: bool = True, hoy: date = None):
-    """Edita las partes resaltadas en amarillo del Word base de Derecho de Petici\u00f3n.
-
-    datos: nit (nombre de aseguradora), paciente, fecha_accidente, factura, motivo, fecha_notif.
-    Devuelve la lista de textos no reconocidos (grupos resaltados que no se modificaron).
-    """
+    """Edita el documento Word de Derecho de Petición adaptándose a plantillas con texto resaltado
+    o plantillas estándar pre-diligenciadas."""
     d = docx.Document(ruta_base)
-    largo, corto = _nombre_aseguradora(datos["nit"])
+    largo, corto = extraer_aseguradora_fila(datos)
+    # Extraer el motivo de objeción directamente de la columna del Excel
+    motivo_val = str(datos.get("motivo") or datos.get("motivo obejcion") or datos.get("motivo objecion") or "").strip()
+
     v = {
         "aseg_largo": largo,
         "aseg_corto": corto,
-        "paciente": re.sub(r"\s+", " ", str(datos["paciente"] or "")).strip(),
-        "factura": str(datos["factura"]).strip(),
-        "fecha_accidente": a_fecha_ddmmyyyy(datos["fecha_accidente"]),
-        "fecha_notif": a_fecha_ddmmyyyy(datos["fecha_notif"]),
-        "motivo": _texto_motivo(datos["motivo"]),
+        "paciente": re.sub(r"\s+", " ", str(datos.get("paciente") or datos.get("nombre paciente") or "")).strip(),
+        "factura": str(datos.get("factura") or "").strip(),
+        "fecha_accidente": a_fecha_ddmmyyyy(datos.get("fecha_accidente") or datos.get("fecha accidente transito")),
+        "fecha_notif": a_fecha_ddmmyyyy(datos.get("fecha_notif") or datos.get("fecha notificacion erp")),
+        "motivo": _texto_motivo(motivo_val),
         "fecha_carta": fecha_carta(hoy),
     }
+
     sin_reconocer = []
+
+    # 1. Procesar grupos resaltados si existen en el documento
     for p in _todos_los_parrafos(d):
         texto_p = p.text
         for g in _grupos_resaltados(p):
@@ -364,20 +444,88 @@ def editar_word_dp(ruta_base: str, ruta_salida: str, datos: dict, quitar_resalta
                 sin_reconocer.append(t.strip())
             else:
                 _poner_texto_grupo(g, nuevo, quitar_resaltado)
+
+    # 2. Identificar factura previa en plantilla para reemplazo exhaustivo
+    vieja_factura = None
+    for p in _todos_los_parrafos(d):
+        m = re.search(r'(?i)Reclamaci[oó]n\s*:\s*([A-Z0-9\-_]+)', p.text)
+        if m:
+            vieja_factura = m.group(1).strip()
+            break
+
+    # 3. Reemplazos estructurales directos en párrafos y tablas
+    for p in _todos_los_parrafos(d):
+        # Fecha carta (ej: Ibagué, octubre 14 de 2026 -> Ibagué, [hoy])
+        reemplazar_en_parrafo(p, r'^[A-Za-zÁÉÍÓÚáéíóúñÑ\s]+,\s+[a-zÁÉÍÓÚáéíóúñÑ]+\s+\d{1,2}\s+de\s+\d{4}', f"Ibagué, {v['fecha_carta']}", re.I)
+        reemplazar_en_parrafo(p, r'\[FECHA_CARTA\]', v['fecha_carta'], re.I)
+
+        # Destinatario
+        if 'SEÑORES' in p.text.upper():
+            reemplazar_en_parrafo(p, r'(?i)(Señores\s*\n\s*)(?:LA\s+)?[A-ZÁÉÍÓÚáéíóúñÑ\s]+?(\s*\n\s*Área)', f"\\g<1>{v['aseg_corto']}\\g<2>")
+        reemplazar_en_parrafo(p, r'\[ASEGURADORA_CORTO\]', v['aseg_corto'], re.I)
+        reemplazar_en_parrafo(p, r'\[ASEGURADORA\]', v['aseg_largo'], re.I)
+
+        # Paciente encabezado
+        reemplazar_en_parrafo(p, r'(?i)^(Paciente\s*:\s*|Paciente\s+).*$', f"\\g<1>{v['paciente']}")
+        reemplazar_en_parrafo(p, r'\[PACIENTE\]|\[NOMBRE PACIENTE\]', v['paciente'], re.I)
+
+        # Paciente en Hechos
+        reemplazar_en_parrafo(p, r'(?i)(prestó servicios médicos al\s+).*?(\s+derivados)', f"\\g<1>{v['paciente']}\\g<2>")
+
+        # Reclamación / Factura encabezado
+        reemplazar_en_parrafo(p, r'(?i)^(Reclamaci[oó]n\s*:\s*).*$', f"\\g<1>{v['factura']}")
+        reemplazar_en_parrafo(p, r'\[FACTURA\]|\[RECLAMACION\]', v['factura'], re.I)
+
+        # Reclamación No. en Hechos
+        reemplazar_en_parrafo(p, r'(?i)(reclamaci[oó]n No\.\s*)[A-Z0-9\-_]+', f"\\g<1>{v['factura']}")
+
+        # Reclamación en Peticiones
+        reemplazar_en_parrafo(p, r'(?i)(reclamaci[oó]n\s+)[A-Z0-9\-_]+(\s+en tanto)', f"\\g<1>{v['factura']}\\g<2>")
+
+        # Fecha evento / accidente
+        reemplazar_en_parrafo(p, r'(?i)(Fecha\s+(?:del\s+)?(?:evento|accidente)\s*:\s*)\d{1,2}/\d{1,2}/\d{4}', f"\\g<1>{v['fecha_accidente']}")
+        reemplazar_en_parrafo(p, r'\[FECHA_ACCIDENTE\]|\[FECHA_EVENTO\]', v['fecha_accidente'], re.I)
+
+        # Fecha notificación en Hechos (preservando el párrafo legal completo sin truncar)
+        reemplazar_en_parrafo(p, r'(?i)(Mediante comunicado de fecha\s+)\d{1,2}/\d{1,2}/\d{4}', f"\\g<1>{v['fecha_notif']}")
+        reemplazar_en_parrafo(p, r'\[FECHA_NOTIF\]|\[FECHA_NOTIFICACION\]', v['fecha_notif'], re.I)
+
+        # Motivo en P45 (reemplaza la frase entre comillas de la objeción)
+        if v.get('motivo'):
+            mot = v['motivo']
+            pat_frase = r'(?i)(La frase:\s*[“"«])(?::\s*)?[^”"»]+([”"»])'
+            reemplazar_en_parrafo(p, pat_frase, f"\\g<1>{mot}\\g<2>")
+            reemplazar_en_parrafo(p, r'\[MOTIVO\]|\[MOTIVO_OBJECION\]', v['motivo'], re.I)
+
+        # Aseguradora en el cuerpo del texto
+        reemplazar_en_parrafo(p, r'(?i)(ante\s+)(?:LA\s+)?[A-ZÁÉÍÓÚáéíóúñÑ\s]+?(\s+bajo la reclamaci[oó]n)', f"\\g<1>{v['aseg_largo']}\\g<2>")
+        reemplazar_en_parrafo(p, r'(?i)(RESPUESTA EMITIDA POR\s+)(?:LA\s+)?[A-ZÁÉÍÓÚáéíóúñÑ\s]+?(\.)', f"\\g<1>{v['aseg_largo']}\\g<2>")
+        reemplazar_en_parrafo(p, r'(?i)(solicito a\s+)(?:LA\s+)?[A-ZÁÉÍÓÚáéíóúñÑ\s]+?(\.?\s*:)', f"\\g<1>{v['aseg_largo']}\\g<2>")
+        reemplazar_en_parrafo(p, r'(?i)(Si la entidad\s+)(?:LA\s+)?[A-ZÁÉÍÓÚáéíóúñÑ\s]+?(\s+sostiene)', f"\\g<1>{v['aseg_largo']}\\g<2>")
+
+        # Si quedó la vieja factura suelta en algún párrafo del texto:
+        if vieja_factura and vieja_factura != v['factura']:
+            reemplazar_en_parrafo(p, re.escape(vieja_factura), v['factura'])
+
+        # Quitar resaltados restantes si se solicitó
+        if quitar_resaltado:
+            for r in p.runs:
+                if r.font.highlight_color is not None:
+                    r.font.highlight_color = None
+
     d.save(ruta_salida)
     return sin_reconocer
 
-
 def editar_word_proforma(ruta_base: str, ruta_salida: str, paquete: str, radicado: str,
                          factura: str, valor: int, quitar_resaltado: bool = False):
-    """Edita la proforma ADRES: tabla de datos y valor en 'RECONOCER Y ORDENAR'."""
+    """Edita la proforma ADRES: tabla de datos, placeholders y valor en 'RECONOCER Y ORDENAR'."""
     d = docx.Document(ruta_base)
     valor_txt = f"${formato_miles(valor)} {numero_a_letras(valor)} PESOS"
     etiquetas = [
         (r"paquete", paquete),
-        (r"radicado\s+adres", radicado),
-        (r"reclamaci[oó]n", factura),
-        (r"valor\s+total\s+objetado", valor_txt),
+        (r"radicado", radicado),
+        (r"reclamaci[oó]n|factura", factura),
+        (r"valor", valor_txt),
     ]
     hechos = set()
     for tabla in d.tables:
@@ -388,79 +536,181 @@ def editar_word_proforma(ruta_base: str, ruta_salida: str, paquete: str, radicad
             etiqueta = normalizar(celdas[0].text)
             for patron, nuevo in etiquetas:
                 if re.search(patron, etiqueta) and patron not in hechos:
-                    parrafos = celdas[1].paragraphs
-                    runs = [r for p in parrafos for r in p.runs]
-                    if runs:
-                        runs[0].text = nuevo
-                        for r in runs[1:]:
-                            r.text = ""
-                    else:
-                        parrafos[0].add_run(nuevo)
+                    for i, p in enumerate(celdas[1].paragraphs):
+                        if i == 0:
+                            p.text = nuevo
+                        else:
+                            p.text = ""
                     hechos.add(patron)
-    if len(hechos) < len(etiquetas):
-        faltan = [p for p, _ in etiquetas if p not in hechos]
-        raise ValueError(f"El Word base no tiene la tabla esperada (faltan: {', '.join(faltan)}).")
 
-    ok = False
+    # Reemplazo en párrafos para placeholders o formatos sin tabla
     for p in _todos_los_parrafos(d):
+        reemplazar_en_parrafo(p, r'\[Insertar N[uú]mero de Paquete.*?\]', paquete)
+        reemplazar_en_parrafo(p, r'\[Insertar N[uú]mero de Radicado.*?\]', radicado)
+        reemplazar_en_parrafo(p, r'\[Insertar N[uú]meros de Facturas.*?\]', factura)
+        reemplazar_en_parrafo(p, r'\[Insertar Valor Total Objetado.*?\]', valor_txt)
+
         if "RECONOCER Y ORDENAR" in p.text.upper():
-            if reemplazar_en_parrafo(p, r"\$\s*(\[[^\]]*\]|[\d\.,]+)", f"${formato_miles(valor)}"):
-                ok = True
-                if quitar_resaltado:
-                    for r in p.runs:
-                        r.font.highlight_color = None
-    if not ok:
-        raise ValueError("No se encontró el valor en el párrafo 'RECONOCER Y ORDENAR'.")
-    if quitar_resaltado:
-        for p in _todos_los_parrafos(d):
+            reemplazar_en_parrafo(p, r"\$\s*(\[[^\]]*\]|[\d\.,]+)", f"${formato_miles(valor)}")
+
+        if quitar_resaltado:
             for r in p.runs:
                 if r.font.highlight_color is not None:
                     r.font.highlight_color = None
+
     d.save(ruta_salida)
 
 
 # ----------------------------------------------------------------------
-# Conversión DOCX -> PDF con Microsoft Word
+# Conversión DOCX -> PDF con Microsoft Word (y fallback LibreOffice)
 # ----------------------------------------------------------------------
+def _buscar_libreoffice():
+    candidatos = [
+        shutil.which("soffice"),
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "LibreOffice", "program", "soffice.exe"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "LibreOffice", "program", "soffice.exe"),
+    ]
+    for c in candidatos:
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+
 def convertir_docx_a_pdf(pares: list):
-    """pares: [(ruta_docx, ruta_pdf), ...]. Usa Word (COM) mediante PowerShell. Devuelve lista de errores."""
+    """pares: [(ruta_docx, ruta_pdf), ...].
+    Usa Word (COM) mediante PowerShell con ExportAsFixedFormat / SaveAs2.
+    Si Word falla, intenta fallback con LibreOffice si está instalado.
+    Devuelve lista de errores formato 'ERROR|ruta_docx|detalle'."""
     if not pares:
         return []
+
+    # Normalizar rutas absolutas con separadores nativos de Windows
+    pares_norm = [(os.path.normpath(os.path.abspath(a)), os.path.normpath(os.path.abspath(b))) for a, b in pares]
+
     carpeta = tempfile.mkdtemp(prefix="proformas_dp_")
     lista = os.path.join(carpeta, "pares.txt")
     with open(lista, "w", encoding="utf-8-sig") as f:
-        for a, b in pares:
+        for a, b in pares_norm:
             f.write(f"{a}|{b}\n")
     ps1 = os.path.join(carpeta, "convertir.ps1")
     with open(ps1, "w", encoding="utf-8-sig") as f:
         f.write(r'''
-$ErrorActionPreference = "Stop"
-$w = New-Object -ComObject Word.Application
-$w.Visible = $false
-$w.DisplayAlerts = 0
+$ErrorActionPreference = "Continue"
+
+# Limpiar instancias huerfanas de WINWORD en segundo plano sin ventana
+Get-Process WINWORD -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -eq 0 } | Stop-Process -Force -ErrorAction SilentlyContinue
+
+try {
+    $w = New-Object -ComObject Word.Application
+    $w.Visible = $false
+    $w.DisplayAlerts = 0
+    $w.ScreenUpdating = $false
+} catch {
+    Write-Output ("ERROR|Word|No se pudo iniciar Microsoft Word COM: " + $_.Exception.Message)
+    exit 1
+}
+
 foreach ($linea in Get-Content -LiteralPath "%s" -Encoding UTF8) {
     if (-not $linea) { continue }
     $p = $linea -split "\|"
+    if ($p.Length -lt 2) { continue }
+    $docx = [System.IO.Path]::GetFullPath($p[0])
+    $pdf = [System.IO.Path]::GetFullPath($p[1])
+
+    $dir = [System.IO.Path]::GetDirectoryName($pdf)
+    if (-not [System.IO.Directory]::Exists($dir)) {
+        [System.IO.Directory]::CreateDirectory($dir) | Out-Null
+    }
+    if (Test-Path -LiteralPath $pdf) {
+        Remove-Item -LiteralPath $pdf -Force -ErrorAction SilentlyContinue
+    }
+
+    $d = $null
     try {
-        $d = $w.Documents.Open($p[0], $false, $true)
-        $d.SaveAs([ref]$p[1], [ref]17)
-        $d.Close([ref]0)
-    } catch { Write-Output ("ERROR|" + $p[0] + "|" + $_.Exception.Message) }
+        # Abrir con ReadOnly=$false para permitir exportacion/guardado sin bloqueo de seguridad
+        $d = $w.Documents.Open($docx, $false, $false)
+        if ($w.ProtectedViewWindows.Count -gt 0) {
+            foreach ($pv in $w.ProtectedViewWindows) {
+                try { $d = $pv.Edit() } catch {}
+            }
+        }
+        
+        $exito = $false
+        # 1. Metodo oficial nativo de Office 2010+
+        try {
+            $d.ExportAsFixedFormat($pdf, 17)
+            $exito = $true
+        } catch {
+            # 2. Fallback con SaveAs2
+            try {
+                $d.SaveAs2($pdf, 17)
+                $exito = $true
+            } catch {
+                # 3. Fallback SaveAs clasico
+                $d.SaveAs([ref]$pdf, [ref]17)
+                $exito = $true
+            }
+        }
+    } catch {
+        Write-Output ("ERROR|" + $docx + "|" + $_.Exception.Message)
+    } finally {
+        if ($null -ne $d) {
+            try {
+                $d.Close([ref]0)
+                [System.Runtime.InteropServices.Marshal]::ReleaseComObject($d) | Out-Null
+            } catch {}
+            $d = $null
+        }
+    }
 }
-$w.Quit()
-''' % lista)
+
+try {
+    $w.Quit([ref]0)
+    [System.Runtime.InteropServices.Marshal]::ReleaseComObject($w) | Out-Null
+} catch {}
+[System.GC]::Collect()
+[System.GC]::WaitForPendingFinalizers()
+''' % lista.replace("\\", "\\\\"))
+
+    errores = []
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1],
-            capture_output=True, text=True, timeout=60 + 20 * len(pares),
+            capture_output=True, text=True, timeout=60 + 25 * len(pares_norm),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         errores = [l for l in r.stdout.splitlines() if l.startswith("ERROR|")]
         if r.returncode != 0 and not errores:
-            errores = [f"ERROR|Word|{(r.stderr or r.stdout).strip()[:300] or 'No se pudo iniciar Microsoft Word'}"]
-        return errores
+            errores = [f"ERROR|Word|{(r.stderr or r.stdout).strip()[:300] or 'Fallo en la ejecucion del proceso Word'}"]
+    except Exception as e:
+        errores = [f"ERROR|Word|Excepción ejecutando PowerShell: {e}"]
     finally:
         shutil.rmtree(carpeta, ignore_errors=True)
+
+    # Si hubo errores, intentar convertir con LibreOffice como salvavidas
+    if errores:
+        soffice = _buscar_libreoffice()
+        if soffice:
+            pendientes = []
+            for docx, pdf in pares_norm:
+                if not os.path.exists(pdf):
+                    pendientes.append((docx, pdf))
+            if pendientes:
+                for docx, pdf in pendientes:
+                    try:
+                        outdir = os.path.dirname(pdf)
+                        res = subprocess.run(
+                            [soffice, "--headless", "--convert-to", "pdf", "--outdir", outdir, docx],
+                            capture_output=True, text=True, timeout=60,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                        if os.path.exists(pdf):
+                            # Resuelto por LibreOffice, quitamos de la lista de errores
+                            errores = [err for err in errores if docx not in err]
+                    except Exception:
+                        pass
+
+    return errores
 
 
 # ----------------------------------------------------------------------
@@ -509,9 +759,13 @@ class ProformasDPWorker(QObject):
             clave = str(fila["factura"]).strip().upper()
             por_factura.setdefault(clave, []).append(fila)
 
-        salida = self.p["carpeta_salida"]
+        salida = os.path.normpath(os.path.abspath(self.p["carpeta_salida"]))
         os.makedirs(salida, exist_ok=True)
-        tmp = tempfile.mkdtemp(prefix="docx_tmp_")
+
+        # Usar subcarpeta dentro de salida en lugar de %TEMP% para evitar bloqueos de Vista Protegida de Word
+        tmp = os.path.join(salida, "_temp_docx")
+        os.makedirs(tmp, exist_ok=True)
+
         quitar = es_dp  # DP: carta final sin resaltado; Proformas: se conserva el formato del Word base
         pares, no_encontradas, errores = [], [], []
         total = len(facturas)
@@ -526,8 +780,8 @@ class ProformasDPWorker(QObject):
                     continue
                 filas_f = por_factura[f]
                 base = f"{etiqueta} {f}" if not es_dp else f"{etiqueta} {f}"
-                docx_tmp = os.path.join(tmp, base + ".docx")
-                pdf_out = os.path.join(salida, base + ".pdf")
+                docx_tmp = os.path.normpath(os.path.join(tmp, base + ".docx"))
+                pdf_out = os.path.normpath(os.path.join(salida, base + ".pdf"))
                 try:
                     if es_dp:
                         editar_word_dp(self.p["word"], docx_tmp, filas_f[0], quitar)
@@ -559,6 +813,26 @@ class ProformasDPWorker(QObject):
                         errores.append(partes[1] if len(partes) > 1 else "?")
                         self._log(f"Error al convertir {os.path.basename(partes[1]) if len(partes) > 1 else ''}: {partes[-1]}", COLOR_ERROR)
                     self.progreso_valor.emit(50 + int(min(k + bloque, len(pares)) / len(pares) * 50))
+
+            # Asegurar que ningun archivo Word se pierda:
+            # Si el PDF se genero con exito, se elimina el temporal .docx
+            # Si el PDF fallo por cualquier razon, se conserva el .docx directamente en la carpeta destino
+            for docx_tmp, pdf_out in pares:
+                if os.path.isfile(pdf_out):
+                    try:
+                        os.remove(docx_tmp)
+                    except Exception:
+                        pass
+                elif os.path.isfile(docx_tmp):
+                    nombre_doc = os.path.basename(docx_tmp)
+                    destino_doc = os.path.join(salida, nombre_doc)
+                    try:
+                        if os.path.abspath(docx_tmp) != os.path.abspath(destino_doc):
+                            shutil.copy2(docx_tmp, destino_doc)
+                        self._log(f"ℹ Se conservó el archivo Word editable: '{nombre_doc}' en la carpeta de destino.", COLOR_WARNING)
+                    except Exception as err_copy:
+                        self._log(f"No se pudo respaldar {nombre_doc}: {err_copy}", COLOR_ERROR)
+
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
