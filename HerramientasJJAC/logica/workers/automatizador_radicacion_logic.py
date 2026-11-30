@@ -8,14 +8,21 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 # ========================================================
 
 def limpiar_valor(valor_str):
-    """Convierte '$ 5.542.250,00' -> 5542250.0"""
-    if not valor_str: return 0.0
+    """Convierte '$ 5.542.250,00' o '381.800' -> float"""
+    if not valor_str:
+        return 0.0
     try:
-        limpio = re.sub(r'[^\d.,]', '', valor_str)
+        limpio = re.sub(r'[^\d.,]', '', str(valor_str)).strip('.,')
+        if not limpio:
+            return 0.0
+        # Si no tiene coma pero termina en .dd (2 decimales) sin otro punto, es decimal inglés
+        if ',' not in limpio and re.match(r'^\d+\.\d{2}$', limpio):
+            return float(limpio)
         # Formato Colombia: Puntos son miles, comas son decimales
         limpio = limpio.replace('.', '').replace(',', '.')
         return float(limpio)
-    except ValueError: return 0.0
+    except ValueError:
+        return 0.0
 
 def extraer_serie_numero_de_nombre(nombre_archivo):
     """Extrae FECR y 336664 del nombre"""
@@ -62,28 +69,78 @@ def analizar_filas_items(texto):
     return items
 
 def analizar_liquidacion_tabular(texto):
-    """Estrategia para las tablas de liquidación FECR estándar"""
+    """
+    Estrategia para tablas de liquidación:
+    1) Formato Previsora con códigos al pie: '1002 Objeción $ ...' / '9023 Pago neto $ ...'
+    2) Formato Previsora nuevo sin códigos: 'Objeción $ ...' / 'Pago neto $ ...' / 'Valor total cobrado $ ...'
+    3) Formato AXA Colpatria SOAT: 'Cobrado ...' / 'Objetado ...' / 'Liquidado ...' / 'Aceptado ...'
+    """
     datos = {
-        'valor_objecion': 0.0, 'valor_pagar': 0.0, 'encontrado': False,
-        'hay_porcentaje_cero': False, 'todos_son_cien': False
+        'valor_objecion': 0.0,
+        'valor_pagar': 0.0,
+        'valor_cobrado': 0.0,
+        'encontrado': False,
+        'hay_porcentaje_cero': False,
+        'todos_son_cien': False,
+        'es_devolucion_expresa': False,
     }
-    # Buscar códigos financieros al pie
-    m_obj = re.search(r'1002\s*(?:Objeci[oó]n)?\s*\$?\s*([\d\.,]+)', texto)
-    m_pag = re.search(r'9023\s*(?:Pago neto)?\s*\$?\s*([\d\.,]+)', texto)
-    
+
+    # 1. Formato Previsora con códigos financieros (1002 / 9023)
+    m_obj = re.search(r'1002\s*(?:Objeci[oó]n)?\s*\$?\s*([\d\.,]+)', texto, re.IGNORECASE)
+    m_pag = re.search(r'9023\s*(?:Pago neto)?\s*\$?\s*([\d\.,]+)', texto, re.IGNORECASE)
+
     if m_obj or m_pag:
         datos['encontrado'] = True
-        if m_obj: datos['valor_objecion'] = limpiar_valor(m_obj.group(1))
-        if m_pag: datos['valor_pagar'] = limpiar_valor(m_pag.group(1))
+        if m_obj:
+            datos['valor_objecion'] = limpiar_valor(m_obj.group(1))
+        if m_pag:
+            datos['valor_pagar'] = limpiar_valor(m_pag.group(1))
+    else:
+        # 2. Formato Previsora nuevo (sin 1002/9023): líneas de totales al pie
+        m_obj_prev = re.search(r'(?m)^\s*Objeci[oó]n\s+\$?\s*([\d\.,]+)\s*$', texto, re.IGNORECASE)
+        m_pag_prev = re.search(r'(?m)^\s*Pago\s+neto\s+\$?\s*([\d\.,]+)\s*$', texto, re.IGNORECASE)
+        m_cob_prev = re.search(r'(?m)^\s*Valor\s+total\s+cobrado\s+\$?\s*([\d\.,]+)\s*$', texto, re.IGNORECASE)
 
-    # Analizar porcentajes de los items para clasificar
+        if m_obj_prev or m_pag_prev:
+            datos['encontrado'] = True
+            if m_obj_prev:
+                datos['valor_objecion'] = limpiar_valor(m_obj_prev.group(1))
+            if m_pag_prev:
+                datos['valor_pagar'] = limpiar_valor(m_pag_prev.group(1))
+            if m_cob_prev:
+                datos['valor_cobrado'] = limpiar_valor(m_cob_prev.group(1))
+        else:
+            # 3. Formato AXA Colpatria SOAT (Cobrado / Objetado / Liquidado / Aceptado)
+            m_obj_axa = re.search(r'(?m)^\s*Objetado\s+\$?\s*([\d\.,]+)\s*$', texto, re.IGNORECASE)
+            m_liq_axa = re.search(r'(?m)^\s*Liquidado\s+\$?\s*([\d\.,]+)\s*$', texto, re.IGNORECASE)
+            m_cob_axa = re.search(r'(?m)^\s*Cobrado\s+\$?\s*([\d\.,]+)\s*$', texto, re.IGNORECASE)
+
+            if m_obj_axa or m_liq_axa:
+                datos['encontrado'] = True
+                if m_obj_axa:
+                    datos['valor_objecion'] = limpiar_valor(m_obj_axa.group(1))
+                if m_liq_axa:
+                    datos['valor_pagar'] = limpiar_valor(m_liq_axa.group(1))
+                if m_cob_axa:
+                    datos['valor_cobrado'] = limpiar_valor(m_cob_axa.group(1))
+
+    # Detectar si la liquidación viene acompañada de una carta expresa de devolución de factura
+    # (Evitando falsos positivos como "No se realiza devolución de documentos")
+    if re.search(
+        r'REF\s*:\s*DEVOLUCI[OÓ]N\s+DE\s+FACTURA|se\s+realiza\s+la\s+devoluci[oó]n\s+de\s+la\s+factura',
+        texto,
+        re.IGNORECASE,
+    ):
+        datos['es_devolucion_expresa'] = True
+
+    # Analizar porcentajes de los items para clasificar (cuando el formato usa porcentajes)
     porcentajes = analizar_items_porcentajes(texto)
     if porcentajes:
         # Si hay items < 99.9%, significa que hay items aceptados
         datos['hay_porcentaje_cero'] = any(p < 99.9 for p in porcentajes)
         # Si todos son > 99%, es glosa total
         datos['todos_son_cien'] = all(p > 99.0 for p in porcentajes)
-    
+
     return datos
 
 def analizar_formato_devolucion_simple(texto):
@@ -132,24 +189,35 @@ def extraer_datos_carta_glosa(ruta_pdf):
     if lectura_tabla['encontrado']:
         res['valor_objecion'] = lectura_tabla['valor_objecion']
         res['tiene_valor'] = True
-        
+
         pagar = lectura_tabla['valor_pagar']
+        cobrado = lectura_tabla.get('valor_cobrado', 0.0)
         hay_ceros = lectura_tabla['hay_porcentaje_cero']
         todos_cien = lectura_tabla['todos_son_cien']
-        
+        es_dev_expresa = lectura_tabla.get('es_devolucion_expresa', False)
+
         v_obj = res.get('valor_objecion', 0.0)
         v_obj_float = float(v_obj) if isinstance(v_obj, (int, float, str)) else 0.0
-        
+
         # Clasificación
-        if pagar > 100: 
+        if es_dev_expresa:
+            res['es_devolucion_total'] = True
+        elif pagar > 100:
             res['es_glosa_parcial'] = True
+        elif cobrado > 0 and 0 < v_obj_float < (cobrado - 1.0):
+            # Si conocemos el total cobrado y la objeción es menor al cobrado, es glosa parcial
+            res['es_glosa_parcial'] = True
+        elif cobrado > 0 and abs(v_obj_float - cobrado) <= 1.0 and v_obj_float > 0:
+            # Si se objetó el 100% del valor total cobrado y pago neto es 0, es glosa total
+            res['es_gt'] = True
         elif hay_ceros:
-            # Caso crítico: Paga $0 pero hay items al 0.00% aceptados
+            # Caso crítico (sin valor total cobrado): Paga $0 pero hay items al 0.00% aceptados
             res['es_glosa_parcial'] = True
         elif todos_cien and v_obj_float > 0:
             res['es_gt'] = True
         else:
-            if v_obj_float > 0: res['es_gt'] = True
+            if v_obj_float > 0:
+                res['es_gt'] = True
 
     # --- ESTRATEGIA 2: FORMATO DEVOLUCIÓN ---
     elif True: 
