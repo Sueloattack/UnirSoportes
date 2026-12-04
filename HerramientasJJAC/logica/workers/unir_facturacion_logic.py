@@ -53,7 +53,7 @@ class UnirFacturacionWorker(QObject):
     Usa hilos en paralelo para:
       - Pre-unir FURIPS + Anexos por número de admisión.
       - Consultar simultáneamente el campo `pedido` en VTFACC{AA} de FoxPro (API GEMA).
-      - Fusionar Factura + (FURIPS + Anexos) en la carpeta `UNIDOS_FACTURACION`.
+      - Fusionar Factura + (FURIPS + Anexos) directamente en la carpeta raíz y eliminar los archivos originales unidos.
     """
     progreso_actualizado = Signal(str, int)
     proceso_finalizado = Signal(dict)
@@ -154,8 +154,6 @@ class UnirFacturacionWorker(QObject):
             10,
         )
 
-        carpeta_salida = os.path.join(self.ruta_carpeta, "UNIDOS_FACTURACION")
-        os.makedirs(carpeta_salida, exist_ok=True)
         temp_dir = tempfile.mkdtemp(prefix="unir_facturacion_")
 
         preunidos_adm: dict[str, str] = {}
@@ -242,18 +240,22 @@ class UnirFacturacionWorker(QObject):
                     return (clave, False, f"Pedido {pedido} ({tabla}): error al pre-unir FURIPS/Anexos: {errores_preunion[pedido]}")
 
                 rutas_finales = [ruta_factura]
+                originales_a_borrar = [ruta_factura]
                 detalle_partes = [os.path.basename(ruta_factura)]
 
                 if pedido in preunidos_adm:
                     rutas_finales.append(preunidos_adm[pedido])
+                    originales_a_borrar.append(furips_por_adm[pedido])
                     detalle_partes.append(os.path.basename(furips_por_adm[pedido]))
                     if pedido in anexos_por_adm:
+                        originales_a_borrar.append(anexos_por_adm[pedido])
                         detalle_partes.append(os.path.basename(anexos_por_adm[pedido]))
                 else:
                     # Respaldo: buscar si existe un anexo cuyo número sea el pedido aunque no haya FURIPS
                     anexo_suelto = next((r for _, n, r in serie_num_archivos if n == pedido), None)
                     if anexo_suelto:
                         rutas_finales.append(anexo_suelto)
+                        originales_a_borrar.append(anexo_suelto)
                         detalle_partes.append(os.path.basename(anexo_suelto))
                     else:
                         return (
@@ -262,13 +264,27 @@ class UnirFacturacionWorker(QObject):
                             f"Pedido/Admisión en {tabla} = {pedido}, pero no se encontró FURIPS ({pedido}.pdf) ni Anexos ({serie}{pedido}.pdf) en la carpeta.",
                         )
 
-                ruta_final = os.path.join(carpeta_salida, f"{clave}.pdf")
+                ruta_final = os.path.join(self.ruta_carpeta, f"{clave}.pdf")
+                ruta_tmp_final = os.path.join(temp_dir, f"final_{clave}.pdf")
                 try:
-                    _unir_lista_pdfs(rutas_finales, ruta_final)
+                    _unir_lista_pdfs(rutas_finales, ruta_tmp_final)
+                    if not os.path.isfile(ruta_tmp_final) or os.path.getsize(ruta_tmp_final) == 0:
+                        return (clave, False, "El PDF unido quedó vacío; no se eliminaron los originales.")
+
+                    # Eliminar los archivos originales que se unieron
+                    for orig in originales_a_borrar:
+                        if os.path.exists(orig):
+                            try:
+                                os.remove(orig)
+                            except Exception:
+                                pass
+
+                    # Colocar el PDF unido definitivo en la carpeta raíz
+                    shutil.move(ruta_tmp_final, ruta_final)
                     return (
                         clave,
                         True,
-                        f"Unido ({tabla}, pedido {pedido}): {' + '.join(detalle_partes)} ➔ UNIDOS_FACTURACION/{clave}.pdf",
+                        f"Unido ({tabla}, pedido {pedido}): {' + '.join(detalle_partes)} ➔ {clave}.pdf (originales eliminados)",
                     )
                 except Exception as e:
                     return (clave, False, f"Error al generar PDF final: {e}")
