@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 from PySide6.QtCore import QObject, Signal
 
@@ -40,6 +41,8 @@ class EpicrisisAdresWorker(QObject):
                 self._limpieza_total_extrema()
             elif self.modo == "limpieza_automatica":
                 self._limpieza_automatica_subcarpetas()
+            elif self.modo == "eliminar_respuesta_adres":
+                self._eliminar_respuesta_adres_en_epicrisis()
             else:
                 self.proceso_finalizado.emit({'error': f"Modo desconocido: {self.modo}"})
         except Exception as e:
@@ -190,3 +193,151 @@ class EpicrisisAdresWorker(QObject):
                 if not archivo_epi: self.progreso_actualizado.emit(f"<p style='color:{COLOR_WARNING};'>[!] Epicris faltante en la carpeta {fid}</p>")
 
         self.proceso_finalizado.emit({'estado': 'completado'})
+
+    @staticmethod
+    def es_pagina_respuesta_glosa_adres(texto_pagina: str) -> tuple[bool, str]:
+        """
+        Detecta si una página de un PDF pertenece a una Respuesta a Glosa ADRES en cualquiera
+        de sus dos formatos conocidos, evitando falsos positivos en FURIPS o Proformas.
+
+        Returns:
+            (es_respuesta, formato_detectado)
+        """
+        if not texto_pagina:
+            return False, ""
+
+        t = re.sub(r"\s+", " ", texto_pagina).upper()
+
+        # Exclusiones explícitas: FURIPS contiene una casilla "Respuesta a glosa" y Proforma no es respuesta
+        if "FORMULARIO UNICO DE RECLAMACION" in t or "PERSONAS JURIDICAS - FURIPS" in t:
+            return False, ""
+        if "PAQUETE NO.:" in t and "RADICADO ADRES NO.:" in t and "RECLAMACION OBJETO DE" in t:
+            return False, ""
+
+        # Formato 1: Encabezado "RESPUESTA A GLOSA PRACTICADA" presente en todas sus páginas
+        if "RESPUESTA A GLOSA PRACTICADA" in t:
+            return True, "F1 (RESPUESTA A GLOSA PRACTICADA)"
+
+        # Formato 2: Formato tabla/resumen CLINICA ASOTRAUMA SAS ("RESPUESTA A GLOSA")
+        if "RESPUESTA A GLOSA" in t:
+            marcadores_f2 = (
+                "MOTIVO DE GLOSA/RESPUESTA",
+                "DEVOLUCION - GLOSA TOTAL - GLOSA PARCIAL",
+                "POR LA PRESENTE ME PERMITO CONTESTAR A USTEDES LA GLOSA",
+                "GLOSAS Y AUDITORÍA DE CUENTAS MÉDICAS",
+                "GLOSAS Y AUDITORIA DE CUENTAS MEDICAS",
+            )
+            if any(m in t for m in marcadores_f2):
+                return True, "F2 (RESPUESTA A GLOSA - ASOTRAUMA)"
+            if "VR FACTURADO" in t and "VR GLOSADO" in t:
+                return True, "F2 (RESPUESTA A GLOSA - ASOTRAUMA)"
+            if "VALOR TOTAL FACTURA:" in t and "VALOR GLOSADO" in t and "VALOR REFUTADO:" in t:
+                return True, "F2 (RESPUESTA A GLOSA - ASOTRAUMA)"
+
+        return False, ""
+
+    def _eliminar_respuesta_adres_en_epicrisis(self):
+        """
+        Recorre la ruta de la cuenta de cobro, localiza todos los archivos EPICRIS (ej. *_EPICRIS.pdf)
+        en sus subcarpetas (o en la raíz) y elimina las páginas correspondientes a Respuestas de Glosa
+        (Formato 1 y Formato 2), conservando el resto del documento intacto.
+        """
+        ruta_raiz = self.parametros.get('ruta_raiz', '')
+        self.progreso_actualizado.emit(
+            f"<p style='color:{COLOR_INFO};'>Iniciando eliminación de Respuestas ADRES en archivos EPICRISIS...</p>"
+            f"<p style='color:{COLOR_DEFAULT};'>Ruta: {ruta_raiz}</p>"
+        )
+
+        if not os.path.isdir(ruta_raiz):
+            return self.proceso_finalizado.emit({'error': f"Error: '{ruta_raiz}' no es un directorio válido."})
+
+        # Buscar archivos EPICRIS (priorizando *_EPICRIS*.pdf en subcarpetas o raíz)
+        archivos_epicris = []
+        for root, dirs, files in os.walk(ruta_raiz):
+            dirs[:] = [d for d in sorted(dirs) if d.upper() not in ("VALIDACION", "VALIDADORECAT_2026")]
+            for fn in sorted(files):
+                if fn.lower().endswith(".pdf") and "epicris" in fn.lower():
+                    # Evitar tocar archivos auxiliares si existe el principal *_EPICRIS.pdf en la misma carpeta
+                    archivos_epicris.append(os.path.join(root, fn))
+
+        if not archivos_epicris:
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_WARNING};'>No se encontraron archivos PDF con 'EPICRIS' en el nombre.</p>"
+            )
+            return self.proceso_finalizado.emit({'estado': 'completado', 'limpiados': 0, 'sin_cambios': 0, 'errores': 0})
+
+        self.progreso_actualizado.emit(
+            f"<p style='color:{COLOR_DEFAULT};'>Se encontraron <b>{len(archivos_epicris)}</b> archivo(s) EPICRIS para analizar.</p>"
+        )
+
+        limpiados = 0
+        sin_cambios = 0
+        errores = 0
+        total_paginas_eliminadas = 0
+
+        for ruta_pdf in archivos_epicris:
+            if self.esta_cancelado:
+                return self.proceso_finalizado.emit({'estado': 'cancelado'})
+
+            rel_path = os.path.relpath(ruta_pdf, ruta_raiz)
+            try:
+                reader = PdfReader(ruta_pdf)
+                total_pags = len(reader.pages)
+                paginas_a_eliminar = []
+                formatos_vistos = set()
+
+                for idx, pagina in enumerate(reader.pages):
+                    texto = pagina.extract_text() or ""
+                    es_rta, fmt = self.es_pagina_respuesta_glosa_adres(texto)
+                    if es_rta:
+                        paginas_a_eliminar.append(idx)
+                        formatos_vistos.add(fmt)
+
+                if not paginas_a_eliminar:
+                    sin_cambios += 1
+                    continue
+
+                if len(paginas_a_eliminar) >= total_pags:
+                    self.progreso_actualizado.emit(
+                        f"<p style='color:{COLOR_WARNING};'>[OMITIDO] {rel_path}: todas sus páginas ({total_pags}) parecen ser respuesta de glosa; no se vacía el archivo por seguridad.</p>"
+                    )
+                    sin_cambios += 1
+                    continue
+
+                set_eliminar = set(paginas_a_eliminar)
+                writer = PdfWriter()
+                for idx in range(total_pags):
+                    if idx not in set_eliminar:
+                        writer.add_page(reader.pages[idx])
+
+                temp_path = ruta_pdf + ".tmp_clean.pdf"
+                with open(temp_path, "wb") as f_out:
+                    writer.write(f_out)
+                writer.close()
+                os.replace(temp_path, ruta_pdf)
+
+                limpiados += 1
+                total_paginas_eliminadas += len(paginas_a_eliminar)
+                pags_nuevas = total_pags - len(paginas_a_eliminar)
+                self.progreso_actualizado.emit(
+                    f"<p style='color:{COLOR_SUCCESS};'>[LIMPIO] <b>{rel_path}</b>: se eliminaron {len(paginas_a_eliminar)} pág(s) "
+                    f"[{', '.join(sorted(formatos_vistos))}] ({total_pags} ➔ {pags_nuevas} págs).</p>"
+                )
+            except Exception as e:
+                errores += 1
+                self.progreso_actualizado.emit(
+                    f"<p style='color:{COLOR_ERROR};'>[ERROR] {rel_path}: {e}</p>"
+                )
+
+        self.progreso_actualizado.emit(
+            f"<br><p style='color:{COLOR_INFO}; font-weight:bold;'>"
+            f"Resumen: {limpiados} archivo(s) limpiado(s) ({total_paginas_eliminadas} págs eliminadas), "
+            f"{sin_cambios} sin cambios, {errores} error(es).</p>"
+        )
+        self.proceso_finalizado.emit({
+            'estado': 'completado',
+            'limpiados': limpiados,
+            'sin_cambios': sin_cambios,
+            'errores': errores,
+            'paginas_eliminadas': total_paginas_eliminadas,
+        })

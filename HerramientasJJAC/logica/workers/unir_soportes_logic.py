@@ -50,41 +50,77 @@ class UnirSoportesWorker(QObject):
 
         # Aplicar filtro de facturas si se proporcionó
         if self.filtro_facturas and len(self.filtro_facturas) > 0:
-            terminos_filtro = set()
-            for f in self.filtro_facturas:
-                t = f.strip().upper()
-                if t:
-                    terminos_filtro.add(t)
-                    m_num = re.search(r'\d+', t)
-                    if m_num:
-                        terminos_filtro.add(m_num.group())
+            criterios = []
+            for raw in self.filtro_facturas:
+                t = raw.strip().upper()
+                if not t:
+                    continue
+                m_sn = re.search(r'(FECR|FCR|COEX|FERR|FERD)[-_\s]*(\d+)', t)
+                if m_sn:
+                    serie = m_sn.group(1)
+                    numero = m_sn.group(2)
+                    criterios.append((t, serie, numero))
+                else:
+                    nums = re.findall(r'\d+', t)
+                    numero = nums[-1] if nums else ""
+                    criterios.append((t, "", numero))
 
-            subcarpetas_filtradas = []
-            for sc in subcarpetas:
-                nom_base = os.path.basename(sc).upper()
-                coincide = False
-                for t in terminos_filtro:
-                    if t in nom_base:
-                        coincide = True
-                        break
-                if not coincide:
-                    m_dig = re.search(r'\d+', nom_base)
-                    if m_dig and m_dig.group() in terminos_filtro:
-                        coincide = True
-                if not coincide:
-                    try:
-                        for a in os.listdir(sc):
-                            a_up = a.upper()
-                            for t in terminos_filtro:
-                                if t in a_up:
-                                    coincide = True
-                                    break
-                            if coincide:
-                                break
-                    except Exception:
-                        pass
-                if coincide:
-                    subcarpetas_filtradas.append(sc)
+            def _series_compatibles(s1: str, s2: str) -> bool:
+                if not s1 or not s2:
+                    return True
+                if s1 == s2:
+                    return True
+                return s1 in ('FECR', 'FCR') and s2 in ('FECR', 'FCR')
+
+            def _extraer_series_texto(texto: str) -> set[str]:
+                return set(re.findall(r'(FECR|FCR|COEX|FERR|FERD)', texto))
+
+            def _carpeta_coincide(sc_path: str) -> bool:
+                nom_base = os.path.basename(sc_path).upper()
+                archivos_carpeta = None
+                for raw_t, serie, numero in criterios:
+                    if numero:
+                        pat_num = re.compile(rf'(?<!\d){re.escape(numero)}(?!\d)')
+                        # 1. Revisar nombre de la subcarpeta
+                        if pat_num.search(nom_base):
+                            series_nom = _extraer_series_texto(nom_base)
+                            if not serie or not series_nom or any(_series_compatibles(serie, s) for s in series_nom):
+                                # Si el filtro exige serie y la carpeta solo tiene el número, validar que no haya conflicto con archivos internos
+                                if serie and not series_nom:
+                                    if archivos_carpeta is None:
+                                        try:
+                                            archivos_carpeta = [a.upper() for a in os.listdir(sc_path)]
+                                        except Exception:
+                                            archivos_carpeta = []
+                                    series_arch = set()
+                                    for a_up in archivos_carpeta:
+                                        if pat_num.search(a_up):
+                                            series_arch.update(_extraer_series_texto(a_up))
+                                    if not series_arch or any(_series_compatibles(serie, s) for s in series_arch):
+                                        return True
+                                else:
+                                    return True
+                        # 2. Revisar nombres de archivos dentro de la subcarpeta
+                        if archivos_carpeta is None:
+                            try:
+                                archivos_carpeta = [a.upper() for a in os.listdir(sc_path)]
+                            except Exception:
+                                archivos_carpeta = []
+                        for a_up in archivos_carpeta:
+                            if not a_up.endswith('.PDF'):
+                                continue
+                            if serie:
+                                if re.search(rf'(?<![A-Z])(?:{re.escape(serie)}|{"FCR" if serie == "FECR" else "FECR" if serie == "FCR" else re.escape(serie)})[-_\s]*{re.escape(numero)}(?!\d)', a_up):
+                                    return True
+                            else:
+                                if pat_num.search(a_up):
+                                    return True
+                    else:
+                        if raw_t in nom_base:
+                            return True
+                return False
+
+            subcarpetas_filtradas = [sc for sc in subcarpetas if _carpeta_coincide(sc)]
 
             if not subcarpetas_filtradas:
                 mensaje = f"Ninguna subcarpeta coincidió con el filtro de facturas ({len(self.filtro_facturas)} especificadas)."

@@ -9,6 +9,7 @@ from logica.workers.unir_soportes_logic import UnirSoportesWorker
 from logica.workers.mover_respuesta_raiz_logic import MoverRespuestaRaizWorker
 from logica.workers.unir_axa_calixto_logic import unir_axa_calixto_logic
 from logica.workers.renombrar_previsora_logic import renombrar_previsora_logic
+from logica.workers.unir_facturacion_logic import UnirFacturacionWorker
 from gui.common.componentes_comunes import SelectorCarpeta
 
 # Worker para la nueva funcionalidad de AXA Calixto
@@ -381,6 +382,8 @@ class UnirSoportesWidget(QWidget):
         self.axa_worker = None
         self.previsora_worker_thread = None
         self.previsora_worker = None
+        self.facturacion_worker_thread = None
+        self.facturacion_worker = None
         self.modo_procesamiento = "Aseguradoras"
 
         self.crear_widgets()
@@ -844,9 +847,34 @@ class UnirSoportesWidget(QWidget):
         """)
         self.boton_mover_respuestas.clicked.connect(self.iniciar_movimiento_respuestas)
 
+        # Botón Unir Facturación
+        self.boton_unir_facturacion = QPushButton("🧾 Unir Facturación")
+        self.boton_unir_facturacion.setMinimumHeight(42)
+        self.boton_unir_facturacion.setCursor(Qt.PointingHandCursor)
+        self.boton_unir_facturacion.setToolTip(
+            "Une en orden: 1° Factura (FECR...) ➔ 2° FURIPS (admisión) ➔ 3° Anexos (FECR + admisión),\n"
+            "relacionando cada factura con su admisión (pedido) desde FoxPro (VTFACC) usando hilos."
+        )
+        self.boton_unir_facturacion.setStyleSheet("""
+            QPushButton {
+                background-color: #16a085;
+                color: white;
+                border: none;
+                border-radius: 6px;
+                padding: 8px;
+                font-weight: bold;
+                font-size: 12px;
+            }
+            QPushButton:hover { background-color: #1abc9c; }
+            QPushButton:pressed { background-color: #0e6655; }
+            QPushButton:disabled { background-color: #5d6d7e; }
+        """)
+        self.boton_unir_facturacion.clicked.connect(self.iniciar_union_facturacion)
+
         layout_especializado.addWidget(self.boton_unir_axa, 0, 0)
         layout_especializado.addWidget(self.boton_renombrar_previsora, 0, 1)
-        layout_especializado.addWidget(self.boton_mover_respuestas, 1, 0, 1, 2)
+        layout_especializado.addWidget(self.boton_mover_respuestas, 1, 0)
+        layout_especializado.addWidget(self.boton_unir_facturacion, 1, 1)
 
         layout_contenido.addWidget(group_especializado)
 
@@ -948,13 +976,26 @@ class UnirSoportesWidget(QWidget):
             self.widget_opciones_adres.setVisible(True)
         self._actualizar_estilo_botones_modo()
 
+    def _parsear_tokens_filtro(self, texto: str) -> list[str]:
+        tokens = []
+        for linea in re.split(r'[\r\n,;\t]+', texto):
+            linea = linea.strip()
+            if not linea:
+                continue
+            linea = re.sub(r'\b(FECR|FCR|COEX|FERR|FERD)\s+(\d+)\b', r'\1\2', linea, flags=re.IGNORECASE)
+            for part in linea.split():
+                p = part.strip()
+                if p:
+                    tokens.append(p)
+        return tokens
+
     def _actualizar_contador_filtro(self):
         texto = self.text_lista_facturas.toPlainText().strip()
         if not texto:
             self.label_contador_filtro.setText("ℹ️ Sin filtro (se procesarán todas)")
             self.label_contador_filtro.setStyleSheet("color: #95a5a6; font-size: 11px; font-style: italic;")
         else:
-            tokens = [t.strip() for t in re.split(r'[\r\n,;\t]+', texto) if t.strip()]
+            tokens = self._parsear_tokens_filtro(texto)
             self.label_contador_filtro.setText(f"🎯 Filtro activo: {len(tokens)} factura(s)")
             self.label_contador_filtro.setStyleSheet("color: #2ecc71; font-size: 11px; font-weight: bold;")
 
@@ -973,6 +1014,8 @@ class UnirSoportesWidget(QWidget):
 
     def _toggle_modo_proforma(self, checked):
         self.frame_proforma.setVisible(checked)
+        if checked and self.checkbox_solo_soportes.isChecked():
+            self.checkbox_solo_soportes.setChecked(False)
 
     def _examinar_poder(self):
         ruta_sugerida = self.selector_origen.path() or ""
@@ -992,7 +1035,8 @@ class UnirSoportesWidget(QWidget):
         if (self.worker_thread and self.worker_thread.isRunning()) or \
            (self.mover_worker_thread and self.mover_worker_thread.isRunning()) or \
            (self.axa_worker_thread and self.axa_worker_thread.isRunning()) or \
-           (self.previsora_worker_thread and self.previsora_worker_thread.isRunning()):
+           (self.previsora_worker_thread and self.previsora_worker_thread.isRunning()) or \
+           (self.facturacion_worker_thread and self.facturacion_worker_thread.isRunning()):
             QMessageBox.warning(self, "Proceso en curso", "Ya hay un proceso en ejecución. Por favor, espere a que termine.")
             return True
         return False
@@ -1007,9 +1051,7 @@ class UnirSoportesWidget(QWidget):
 
         # Parsear filtro de facturas si fue suministrado
         texto_filtro = self.text_lista_facturas.toPlainText().strip()
-        filtro_facturas = []
-        if texto_filtro:
-            filtro_facturas = [token.strip() for token in re.split(r'[\r\n,;\t]+', texto_filtro) if token.strip()]
+        filtro_facturas = self._parsear_tokens_filtro(texto_filtro) if texto_filtro else []
 
         solo_soportes = self.checkbox_solo_soportes.isChecked()
         modo_proforma = False
@@ -1183,18 +1225,54 @@ class UnirSoportesWidget(QWidget):
             self.previsora_worker_thread.quit()
             self.previsora_worker_thread.wait()
 
+    def iniciar_union_facturacion(self):
+        if self.es_proceso_en_ejecucion(): return
+
+        ruta_origen = self.selector_origen.path()
+        if not ruta_origen:
+            QMessageBox.critical(self, "Error", "Debe seleccionar la carpeta de la cuenta de cobro con las facturas, FURIPS y anexos.")
+            return
+
+        texto_filtro = self.text_lista_facturas.toPlainText().strip()
+        filtro_facturas = self._parsear_tokens_filtro(texto_filtro) if texto_filtro else []
+
+        self.deshabilitar_botones()
+        self.boton_unir_facturacion.setText("Uniendo Facturación...")
+
+        self.facturacion_worker_thread = QThread()
+        self.facturacion_worker = UnirFacturacionWorker(ruta_origen, filtro_facturas=filtro_facturas)
+        self.facturacion_worker.moveToThread(self.facturacion_worker_thread)
+        self.facturacion_worker.progreso_actualizado.connect(self.actualizar_progreso_axa)
+        self.facturacion_worker.proceso_finalizado.connect(self.proceso_facturacion_finalizado)
+        self.facturacion_worker_thread.started.connect(self.facturacion_worker.ejecutar)
+        self.facturacion_worker_thread.start()
+
+    def proceso_facturacion_finalizado(self, resultados):
+        self.habilitar_botones()
+        self.label_progreso.setText("Proceso de Unir Facturación finalizado.")
+        self.barra_progreso.setValue(100)
+        if self.facturacion_worker_thread:
+            self.facturacion_worker_thread.quit()
+            self.facturacion_worker_thread.wait()
+        dialogo_resultados = ResultadosDialog(resultados, self)
+        dialogo_resultados.setWindowTitle("Resultados de Unir Facturación")
+        dialogo_resultados.exec()
+
     def deshabilitar_botones(self):
         self.boton_unir_axa.setEnabled(False)
         self.boton_renombrar_previsora.setEnabled(False)
         self.boton_mover_respuestas.setEnabled(False)
+        self.boton_unir_facturacion.setEnabled(False)
         self.boton_procesar.setEnabled(False)
 
     def habilitar_botones(self):
         self.boton_unir_axa.setEnabled(True)
         self.boton_renombrar_previsora.setEnabled(True)
         self.boton_mover_respuestas.setEnabled(True)
+        self.boton_unir_facturacion.setEnabled(True)
         self.boton_procesar.setEnabled(True)
         self.boton_unir_axa.setText("🔗 Unir AXA Calixto")
         self.boton_renombrar_previsora.setText("📝 Renombrar Previsora")
         self.boton_mover_respuestas.setText("📤 Mover Respuestas a Raíz")
+        self.boton_unir_facturacion.setText("🧾 Unir Facturación")
         self.boton_procesar.setText("▶ Iniciar Unión de Soportes")

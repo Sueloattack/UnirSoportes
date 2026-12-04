@@ -87,9 +87,28 @@ class EpicrisisAdresWidget(QWidget):
         self.ruta_raiz_le, ly_raiz = crear_selector_carpeta("Carpeta Raíz (con subcarpetas 4318, etc.):", "Seleccionar")
         g_layout.addLayout(ly_raiz)
         
-        self.btn_auto = QPushButton("3. Limpieza Automática")
+        self.btn_auto = QPushButton("3. Limpieza Automática (comparando con archivo RTA)")
         self.btn_auto.clicked.connect(self.ejecutar_automatica)
         g_layout.addWidget(self.btn_auto)
+
+        self.btn_eliminar_rta_adres = QPushButton("4. Eliminar PDF de Respuesta ADRES (en Epicrisis)")
+        self.btn_eliminar_rta_adres.setToolTip(
+            "Recorre todos los archivos EPICRIS de la cuenta de cobro y elimina automáticamente las páginas "
+            "de respuesta de glosa (Formato 'RESPUESTA A GLOSA PRACTICADA' y Formato 'RESPUESTA A GLOSA' Asotrauma)."
+        )
+        self.btn_eliminar_rta_adres.setStyleSheet("""
+            QPushButton {
+                background-color: #c0392b;
+                color: white;
+                font-weight: bold;
+                padding: 8px;
+                border-radius: 5px;
+            }
+            QPushButton:hover { background-color: #e74c3c; }
+            QPushButton:disabled { background-color: #5d6d7e; color: #a6acaf; }
+        """)
+        self.btn_eliminar_rta_adres.clicked.connect(self.ejecutar_eliminar_respuesta_adres)
+        g_layout.addWidget(self.btn_eliminar_rta_adres)
 
         layout.addWidget(grupo)
         layout.addStretch()
@@ -120,6 +139,15 @@ class EpicrisisAdresWidget(QWidget):
         
         params = {'ruta_raiz': ruta_raiz}
         self.lanzar_worker(params, "limpieza_automatica")
+
+    def ejecutar_eliminar_respuesta_adres(self):
+        ruta_raiz = self.ruta_raiz_le.text().strip()
+        if not ruta_raiz:
+            self.log_browser.append(f"<font color='{self.color_error}'>Por favor seleccione la ruta de la cuenta de cobro.</font>")
+            return
+
+        params = {'ruta_raiz': ruta_raiz}
+        self.lanzar_worker(params, "eliminar_respuesta_adres")
 
     def lanzar_worker(self, parametros, modo):
         self.boton_cancelar.setEnabled(True)

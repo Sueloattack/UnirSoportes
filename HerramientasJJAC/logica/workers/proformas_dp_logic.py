@@ -839,8 +839,175 @@ class ProformasDPWorker(QObject):
         generados = sum(1 for _, pdf in pares if os.path.exists(pdf))
         self.progreso_valor.emit(100)
         self.proceso_finalizado.emit({
+            'accion': 'generar',
             'generados': generados,
             'no_encontradas': no_encontradas,
             'errores': errores,
             'carpeta': salida,
+        })
+
+
+class MoverProformasDPWorker(QObject):
+    """Mueve los PDFs generados (PROFORMA <factura>.pdf o DP <factura>.pdf) a sus subcarpetas correspondientes."""
+    progreso_actualizado = Signal(str)
+    progreso_valor = Signal(int)
+    proceso_finalizado = Signal(dict)
+
+    def __init__(self, carpeta_origen: str, carpeta_destino_raiz: str, modo: str):
+        super().__init__()
+        self.carpeta_origen = carpeta_origen
+        self.carpeta_destino_raiz = carpeta_destino_raiz
+        self.modo = modo
+        self.esta_cancelado = False
+
+    def cancelar(self):
+        self.esta_cancelado = True
+
+    def _log(self, msg: str, color: str = COLOR_INFO):
+        self.progreso_actualizado.emit(f"<p style='color:{color};'>{msg}</p>")
+
+    def _extraer_info_archivo(self, nombre_archivo: str) -> dict | None:
+        prefijo = "DP" if self.modo == MODO_DP else "PROFORMA"
+        patron = re.compile(
+            rf"^{prefijo}[\s_-]+([A-Z]{{2,6}})?[\s_-]*(\d+)\.pdf$",
+            re.IGNORECASE,
+        )
+        m = patron.match(nombre_archivo.strip())
+        if not m:
+            return None
+        serie = (m.group(1) or "").upper()
+        numero = m.group(2)
+        return {"nombre": nombre_archivo, "serie": serie, "numero": numero}
+
+    def _extraer_serie_carpeta(self, ruta_carpeta: str) -> str | None:
+        try:
+            for filename in os.listdir(ruta_carpeta):
+                if filename.lower().endswith(".pdf"):
+                    m = re.search(r"(FECR|FCR|COEX|FERR|FERD)[_-]?(\d+)", filename, re.IGNORECASE)
+                    if m:
+                        return m.group(1).upper()
+        except Exception:
+            pass
+        return None
+
+    def _buscar_carpetas_destino(self, subcarpetas: list[str], serie: str, numero: str) -> list[str]:
+        exactas = []
+        prefijo = []
+        contiene = []
+        serie_num = f"{serie}{numero}" if serie else ""
+        pat_num_borde = re.compile(rf"(?<!\d){re.escape(numero)}(?!\d)")
+
+        for sc in subcarpetas:
+            sc_up = sc.strip().upper()
+            if sc_up == numero or (serie_num and sc_up in {serie_num, f"{serie}-{numero}", f"{serie}_{numero}", f"{serie} {numero}"}):
+                exactas.append(sc)
+            elif sc_up.startswith(numero) and (len(sc_up) == len(numero) or not sc_up[len(numero)].isdigit()):
+                prefijo.append(sc)
+            elif pat_num_borde.search(sc_up):
+                contiene.append(sc)
+
+        if exactas:
+            return exactas
+        if prefijo:
+            return prefijo
+        return contiene
+
+    def ejecutar(self):
+        try:
+            self._procesar()
+        except Exception as e:
+            self.proceso_finalizado.emit({'accion': 'mover', 'error': str(e)})
+
+    def _procesar(self):
+        etiqueta = "DP" if self.modo == MODO_DP else "PROFORMA"
+        if not os.path.isdir(self.carpeta_origen):
+            self.proceso_finalizado.emit({'accion': 'mover', 'error': f"La carpeta origen no existe: {self.carpeta_origen}"})
+            return
+        if not os.path.isdir(self.carpeta_destino_raiz):
+            self.proceso_finalizado.emit({'accion': 'mover', 'error': f"La carpeta destino no existe: {self.carpeta_destino_raiz}"})
+            return
+
+        archivos = []
+        for fn in sorted(os.listdir(self.carpeta_origen)):
+            fp = os.path.join(self.carpeta_origen, fn)
+            if os.path.isfile(fp) and fn.lower().endswith(".pdf"):
+                info = self._extraer_info_archivo(fn)
+                if info:
+                    archivos.append(info)
+
+        if not archivos:
+            self._log(f"No se encontraron archivos PDF con formato «{etiqueta} <factura>.pdf» en: {self.carpeta_origen}", COLOR_WARNING)
+            self.progreso_valor.emit(100)
+            self.proceso_finalizado.emit({
+                'accion': 'mover',
+                'movidos': 0,
+                'no_encontradas': [],
+                'errores': [],
+                'carpeta': self.carpeta_destino_raiz,
+            })
+            return
+
+        subcarpetas = [
+            d for d in os.listdir(self.carpeta_destino_raiz)
+            if os.path.isdir(os.path.join(self.carpeta_destino_raiz, d))
+        ]
+        self._log(f"Encontrados {len(archivos)} archivo(s) {etiqueta} y {len(subcarpetas)} subcarpeta(s) en destino.")
+
+        movidos = 0
+        no_encontradas = []
+        errores = []
+        total = len(archivos)
+
+        for i, info in enumerate(archivos, 1):
+            if self.esta_cancelado:
+                return self.proceso_finalizado.emit({'accion': 'mover', 'estado': 'cancelado'})
+
+            nombre = info["nombre"]
+            serie = info["serie"]
+            numero = info["numero"]
+
+            posibles = self._buscar_carpetas_destino(subcarpetas, serie, numero)
+            if len(posibles) == 1:
+                carpeta_dest = posibles[0]
+                ruta_carpeta_dest = os.path.join(self.carpeta_destino_raiz, carpeta_dest)
+
+                if serie:
+                    serie_dest = self._extraer_serie_carpeta(ruta_carpeta_dest)
+                    compatibles = (
+                        not serie_dest
+                        or serie == serie_dest
+                        or (serie in ("FECR", "FCR") and serie_dest in ("FECR", "FCR"))
+                    )
+                    if not compatibles:
+                        msg = f"{nombre}: serie ({serie}) no coincide con carpeta '{carpeta_dest}' ({serie_dest})."
+                        errores.append(nombre)
+                        self._log(msg, COLOR_ERROR)
+                        self.progreso_valor.emit(int(i / total * 100))
+                        continue
+
+                origen_path = os.path.join(self.carpeta_origen, nombre)
+                destino_path = os.path.join(ruta_carpeta_dest, nombre)
+                try:
+                    shutil.move(origen_path, destino_path)
+                    movidos += 1
+                    self._log(f"Movido: {nombre} ➔ {carpeta_dest}/", COLOR_SUCCESS)
+                except Exception as e:
+                    errores.append(nombre)
+                    self._log(f"Error moviendo {nombre}: {e}", COLOR_ERROR)
+            elif len(posibles) > 1:
+                errores.append(nombre)
+                self._log(f"{nombre}: ambigüedad, múltiples carpetas coinciden ({', '.join(posibles)}).", COLOR_WARNING)
+            else:
+                no_encontradas.append(nombre)
+                self._log(f"{nombre}: no se encontró subcarpeta para factura {serie}{numero}.", COLOR_WARNING)
+
+            self.progreso_valor.emit(int(i / total * 100))
+
+        self.progreso_valor.emit(100)
+        self.proceso_finalizado.emit({
+            'accion': 'mover',
+            'movidos': movidos,
+            'no_encontradas': no_encontradas,
+            'errores': errores,
+            'carpeta': self.carpeta_destino_raiz,
         })

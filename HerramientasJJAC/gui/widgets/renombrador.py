@@ -50,9 +50,11 @@ class RenombradorWidget(QWidget):
         self.boton_json_cascada = QPushButton("JSON Cascada/Carpetas")
         self.boton_solo_cascada = QPushButton("Solo Cascada JSON")
         self.boton_cuv_nota_ajuste = QPushButton("CUV NotaAjuste")
+        self.boton_rips_cuv_zip = QPushButton("RIPS/CUV + ZIP (800209891)")
         self.boton_validar_mundial = QPushButton("Validar Modo Mundial")
 
         self.boton_solo_cascada.setToolTip("Formatea en cascada (indent=4) todos los archivos .json de la carpeta seleccionada sin moverlos ni renombrarlos.")
+        self.boton_rips_cuv_zip.setToolTip("Renombra RIPS base y CUV (resultadosmsps) a 800209891_FACTURA_RIPS.json / _CUV.json y crea 800209891_FACTURA.zip con ambos.")
 
         self.botones_modo = {
             'activa': self.boton_activa,
@@ -63,6 +65,7 @@ class RenombradorWidget(QWidget):
             'json': self.boton_json,
             'json_cascada': self.boton_json_cascada,
             'solo_cascada': self.boton_solo_cascada,
+            'json_rips_cuv_zip': self.boton_rips_cuv_zip,
             'validar_mundial': self.boton_validar_mundial,
             'cuv_nota_ajuste': self.boton_cuv_nota_ajuste,
         }
@@ -74,6 +77,7 @@ class RenombradorWidget(QWidget):
         self.boton_json.clicked.connect(lambda: self.iniciar_proceso('json'))
         self.boton_json_cascada.clicked.connect(lambda: self.iniciar_proceso('json_cascada'))
         self.boton_solo_cascada.clicked.connect(lambda: self.iniciar_proceso('solo_cascada'))
+        self.boton_rips_cuv_zip.clicked.connect(lambda: self.iniciar_proceso('json_rips_cuv_zip'))
         self.boton_validar_mundial.clicked.connect(lambda: self.iniciar_proceso('validar_mundial'))
         self.boton_cuv_nota_ajuste.clicked.connect(lambda: self.iniciar_proceso('cuv_nota_ajuste'))
 
@@ -90,7 +94,8 @@ class RenombradorWidget(QWidget):
         layout_acciones.addWidget(self.boton_cuv_nota_ajuste, 1, 3)
 
         # Fila 2
-        layout_acciones.addWidget(self.boton_validar_mundial, 2, 0, 1, 4)
+        layout_acciones.addWidget(self.boton_rips_cuv_zip, 2, 0, 1, 2)
+        layout_acciones.addWidget(self.boton_validar_mundial, 2, 2, 1, 2)
 
         grupo_acciones.setLayout(layout_acciones)
         layout_principal.addWidget(grupo_acciones)

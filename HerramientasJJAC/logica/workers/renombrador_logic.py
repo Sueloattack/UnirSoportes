@@ -44,6 +44,8 @@ class RenombradorWorker(QObject):
             self.procesar_json_cascada_y_carpetas()
         elif self.modo == 'solo_cascada':
             self.procesar_solo_cascada_json()
+        elif self.modo == 'json_rips_cuv_zip':
+            self.procesar_rips_cuv_zip()
         elif self.modo == 'validar_mundial':
             self.validar_modo_mundial()
         elif self.modo == 'cuv_nota_ajuste':
@@ -1031,6 +1033,174 @@ class RenombradorWorker(QObject):
 
         except Exception as e:
             self.emit_fallo(resultados, "CRÍTICO", f"Error inesperado en CUV NotaAjuste: {e}")
+
+        self.proceso_finalizado.emit(resultados)
+
+    def procesar_rips_cuv_zip(self):
+        """
+        Renombra JSONs RIPS base (ej: fecr409731.json) y CUV (ej: resultadosmsps_fecr409731_id...json)
+        al formato:
+          - 800209891_FECR409731_RIPS.json
+          - 800209891_FECR409731_CUV.json
+        Y crea el archivo comprimido 800209891_FECR409731.zip con ambos archivos adentro.
+        """
+        import json
+        import zipfile
+
+        resultados = {'exitosos': [], 'fallidos': []}
+        nit_defecto = "800209891"
+
+        patron_cuv_msps = re.compile(r"^resultadosmsps_([a-zA-Z0-9]+)_.*\.json$", re.IGNORECASE)
+        patron_cuv_ya = re.compile(r"^(\d+)_([a-zA-Z0-9]+)_CUV\.json$", re.IGNORECASE)
+        patron_rips_ya = re.compile(r"^(\d+)_([a-zA-Z0-9]+)_RIPS\.json$", re.IGNORECASE)
+        patron_rips_base = re.compile(r"^([a-zA-Z]+\d+)\.json$", re.IGNORECASE)
+
+        try:
+            if not os.path.isdir(self.ruta_carpeta_raiz):
+                self.emit_fallo(resultados, "N/A", "La ruta seleccionada no existe o no es un directorio.")
+                self.proceso_finalizado.emit(resultados)
+                return
+
+            archivos = [
+                f for f in sorted(os.listdir(self.ruta_carpeta_raiz))
+                if f.lower().endswith(".json") and os.path.isfile(os.path.join(self.ruta_carpeta_raiz, f))
+            ]
+
+            if not archivos:
+                self.emit_fallo(resultados, "N/A", "No se encontraron archivos .json en la carpeta raíz.", 'warning')
+                self.proceso_finalizado.emit(resultados)
+                return
+
+            grupos = {}  # factura_upper -> {'rips': path, 'cuv': path, 'nit': nit}
+
+            for archivo in archivos:
+                ruta = os.path.join(self.ruta_carpeta_raiz, archivo)
+
+                m_cuv_msps = patron_cuv_msps.match(archivo)
+                if m_cuv_msps:
+                    fac = m_cuv_msps.group(1).upper()
+                    grupos.setdefault(fac, {'rips': None, 'cuv': None, 'nit': nit_defecto})['cuv'] = ruta
+                    continue
+
+                m_cuv_ya = patron_cuv_ya.match(archivo)
+                if m_cuv_ya:
+                    nit_f, fac = m_cuv_ya.group(1), m_cuv_ya.group(2).upper()
+                    g = grupos.setdefault(fac, {'rips': None, 'cuv': None, 'nit': nit_f})
+                    g['cuv'] = ruta
+                    g['nit'] = nit_f
+                    continue
+
+                m_rips_ya = patron_rips_ya.match(archivo)
+                if m_rips_ya:
+                    nit_f, fac = m_rips_ya.group(1), m_rips_ya.group(2).upper()
+                    g = grupos.setdefault(fac, {'rips': None, 'cuv': None, 'nit': nit_f})
+                    g['rips'] = ruta
+                    g['nit'] = nit_f
+                    continue
+
+                m_rips_base = patron_rips_base.match(archivo)
+                if m_rips_base:
+                    fac = m_rips_base.group(1).upper()
+                    g = grupos.setdefault(fac, {'rips': None, 'cuv': None, 'nit': nit_defecto})
+                    g['rips'] = ruta
+                    # Intentar leer NIT del JSON base
+                    for enc in ('utf-8', 'utf-8-sig', 'latin-1', 'cp1252'):
+                        try:
+                            with open(ruta, 'r', encoding=enc) as fj:
+                                data = json.load(fj)
+                            if isinstance(data, dict):
+                                nit_json = str(data.get("numDocumentoIdObligado", "")).strip()
+                                if nit_json.isdigit():
+                                    g['nit'] = nit_json
+                            break
+                        except Exception:
+                            continue
+
+            if not grupos:
+                self.emit_fallo(resultados, "N/A", "No se encontraron archivos RIPS base o CUV (resultadosmsps) reconocibles.", 'warning')
+                self.proceso_finalizado.emit(resultados)
+                return
+
+            self.progreso_actualizado.emit(
+                f"<p style='color:{COLOR_INFO};'>Se identificaron <b>{len(grupos)}</b> factura(s) para renombrar (RIPS/CUV) y comprimir en ZIP.</p>"
+            )
+
+            zips_creados = 0
+            for fac, info in sorted(grupos.items()):
+                if self.esta_cancelado:
+                    break
+
+                nit = info.get('nit') or nit_defecto
+                ruta_rips = info.get('rips')
+                ruta_cuv = info.get('cuv')
+
+                ruta_rips_final = os.path.join(self.ruta_carpeta_raiz, f"{nit}_{fac}_RIPS.json")
+                ruta_cuv_final = os.path.join(self.ruta_carpeta_raiz, f"{nit}_{fac}_CUV.json")
+                ruta_zip_final = os.path.join(self.ruta_carpeta_raiz, f"{nit}_{fac}.zip")
+
+                # Renombrar RIPS
+                if ruta_rips and os.path.normcase(ruta_rips) != os.path.normcase(ruta_rips_final):
+                    try:
+                        if os.path.exists(ruta_rips_final):
+                            os.remove(ruta_rips_final)
+                        os.rename(ruta_rips, ruta_rips_final)
+                        self.progreso_actualizado.emit(
+                            f"<p style='color:{COLOR_DEFAULT};'>- RIPS: {os.path.basename(ruta_rips)} ➔ <b>{os.path.basename(ruta_rips_final)}</b></p>"
+                        )
+                    except Exception as e:
+                        self.emit_fallo(resultados, os.path.basename(ruta_rips), f"Error renombrando RIPS: {e}")
+                        continue
+                elif ruta_rips:
+                    ruta_rips_final = ruta_rips
+
+                # Renombrar CUV
+                if ruta_cuv and os.path.normcase(ruta_cuv) != os.path.normcase(ruta_cuv_final):
+                    try:
+                        if os.path.exists(ruta_cuv_final):
+                            os.remove(ruta_cuv_final)
+                        os.rename(ruta_cuv, ruta_cuv_final)
+                        self.progreso_actualizado.emit(
+                            f"<p style='color:{COLOR_DEFAULT};'>- CUV: {os.path.basename(ruta_cuv)} ➔ <b>{os.path.basename(ruta_cuv_final)}</b></p>"
+                        )
+                    except Exception as e:
+                        self.emit_fallo(resultados, os.path.basename(ruta_cuv), f"Error renombrando CUV: {e}")
+                        continue
+                elif ruta_cuv:
+                    ruta_cuv_final = ruta_cuv
+
+                # Crear ZIP si existen ambos archivos
+                tiene_rips = bool(ruta_rips and os.path.isfile(ruta_rips_final))
+                tiene_cuv = bool(ruta_cuv and os.path.isfile(ruta_cuv_final))
+
+                if tiene_rips and tiene_cuv:
+                    try:
+                        with zipfile.ZipFile(ruta_zip_final, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                            zf.write(ruta_rips_final, arcname=os.path.basename(ruta_rips_final))
+                            zf.write(ruta_cuv_final, arcname=os.path.basename(ruta_cuv_final))
+                        zips_creados += 1
+                        mensaje = f"ZIP creado: <b>{os.path.basename(ruta_zip_final)}</b> (RIPS + CUV)"
+                        resultados['exitosos'].append({'archivo': fac, 'razon': mensaje})
+                        self.progreso_actualizado.emit(f"<p style='color:{COLOR_SUCCESS};'>✔ {mensaje}</p>")
+                    except Exception as e:
+                        self.emit_fallo(resultados, fac, f"Error creando ZIP {os.path.basename(ruta_zip_final)}: {e}")
+                else:
+                    faltante = "CUV" if tiene_rips else "RIPS"
+                    self.emit_fallo(
+                        resultados,
+                        fac,
+                        f"Par incompleto (falta archivo {faltante}). Se renombró el existente pero no se generó .zip.",
+                        'warning',
+                    )
+
+            if self.esta_cancelado:
+                self.progreso_actualizado.emit(f"<p style='color:{COLOR_WARNING};'>Proceso cancelado por el usuario.</p>")
+            else:
+                self.progreso_actualizado.emit(
+                    f"<br><p style='color:{COLOR_SUCCESS}; font-size:13px;'><b>[RESUMEN RIPS/CUV + ZIP]</b>: {zips_creados} archivo(s) .zip generados correctamente.</p>"
+                )
+
+        except Exception as e:
+            self.emit_fallo(resultados, "CRÍTICO", f"Error inesperado en RIPS/CUV + ZIP: {e}")
 
         self.proceso_finalizado.emit(resultados)
 

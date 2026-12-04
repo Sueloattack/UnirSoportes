@@ -3,12 +3,13 @@ import re
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QGroupBox,
                                QLabel, QTextEdit, QProgressBar, QStackedWidget,
-                               QButtonGroup)
+                               QButtonGroup, QFileDialog)
 from PySide6.QtCore import QThread, Qt
 
 from gui.common.componentes_comunes import (crear_selector_carpeta, crear_selector_archivo,
                                             setup_logging_browser)
-from logica.workers.proformas_dp_logic import (ProformasDPWorker, MODO_PROFORMA, MODO_DP)
+from logica.workers.proformas_dp_logic import (ProformasDPWorker, MoverProformasDPWorker,
+                                               MODO_PROFORMA, MODO_DP)
 
 
 class _PanelModo(QWidget):
@@ -33,16 +34,37 @@ class _PanelModo(QWidget):
         self.word_le, ly_word = crear_selector_archivo(
             "Word base:", "Seleccionar Word base", "Word (*.docx);;Todos los archivos (*.*)")
         self.salida_le, ly_salida = crear_selector_carpeta("Carpeta de PDFs:", "Seleccionar carpeta de salida")
+        self.destino_mover_le, ly_destino_mover = crear_selector_carpeta(
+            "Carpeta destino (subcarpetas):", "Seleccionar carpeta de cuentas/facturas"
+        )
         g.addLayout(ly_excel)
         g.addLayout(ly_word)
 
         g.addWidget(QLabel("Listado de facturas (una por línea, o separadas por espacio/coma):"))
         self.lista_te = QTextEdit()
         self.lista_te.setPlaceholderText("FECR216830\nFECR210300\n...")
-        self.lista_te.setMinimumHeight(110)
+        self.lista_te.setMinimumHeight(100)
         g.addWidget(self.lista_te)
 
         g.addLayout(ly_salida)
+        g.addLayout(ly_destino_mover)
+
+        etiqueta_mover = "📂 Mover DP a Carpetas" if modo == MODO_DP else "📂 Mover Proformas a Carpetas"
+        self.btn_mover = QPushButton(etiqueta_mover)
+        self.btn_mover.setMinimumHeight(34)
+        self.btn_mover.setCursor(Qt.PointingHandCursor)
+        self.btn_mover.setStyleSheet("""
+            QPushButton {
+                background-color: #d35400;
+                color: white;
+                border: none;
+                border-radius: 5px;
+                font-weight: bold;
+            }
+            QPushButton:hover { background-color: #e67e22; }
+            QPushButton:disabled { background-color: #5d6d7e; color: #a6acaf; }
+        """)
+        g.addWidget(self.btn_mover)
 
         layout.addWidget(grupo)
 
@@ -126,6 +148,8 @@ class ProformasDPWidget(QWidget):
             "PDF resultante: «DP <factura>.pdf».")
         self.paneles.addWidget(self.panel_proforma)
         self.paneles.addWidget(self.panel_dp)
+        self.panel_proforma.btn_mover.clicked.connect(self.iniciar_mover)
+        self.panel_dp.btn_mover.clicked.connect(self.iniciar_mover)
         layout.addWidget(self.paneles)
         self.grupo_modo.idClicked.connect(self.paneles.setCurrentIndex)
 
@@ -178,6 +202,38 @@ class ProformasDPWidget(QWidget):
         self.hilo_trabajo.started.connect(self.worker.ejecutar)
         self.hilo_trabajo.start()
 
+    def iniciar_mover(self):
+        panel = self._panel_actual()
+        carpeta_origen = panel.salida_le.text().strip()
+        if not carpeta_origen or not os.path.isdir(carpeta_origen):
+            self.log_browser.append(
+                f"<font color='{self.color_error}'>Selecciona primero una 'Carpeta de PDFs' válida donde están los archivos generados.</font>"
+            )
+            return
+
+        carpeta_destino = panel.destino_mover_le.text().strip()
+        if not carpeta_destino or not os.path.isdir(carpeta_destino):
+            carpeta_sel = QFileDialog.getExistingDirectory(
+                self, "Seleccionar carpeta raíz con subcarpetas de facturas"
+            )
+            if not carpeta_sel:
+                return
+            panel.destino_mover_le.setText(carpeta_sel)
+            carpeta_destino = carpeta_sel
+
+        self.log_browser.clear()
+        self.barra.setValue(0)
+        self._bloquear(True)
+
+        self.hilo_trabajo = QThread()
+        self.worker = MoverProformasDPWorker(carpeta_origen, carpeta_destino, panel.modo)
+        self.worker.moveToThread(self.hilo_trabajo)
+        self.worker.progreso_actualizado.connect(self.log_browser.append)
+        self.worker.progreso_valor.connect(self.barra.setValue)
+        self.worker.proceso_finalizado.connect(self.finalizar)
+        self.hilo_trabajo.started.connect(self.worker.ejecutar)
+        self.hilo_trabajo.start()
+
     def cancelar(self):
         if self.worker and self.hilo_trabajo and self.hilo_trabajo.isRunning():
             self.worker.cancelar()
@@ -186,10 +242,23 @@ class ProformasDPWidget(QWidget):
 
     def finalizar(self, resultados: dict):
         self._bloquear(False)
+        accion = resultados.get('accion', 'generar')
         if 'error' in resultados:
             self.log_browser.append(f"<font color='{self.color_error}'><b>Error: {resultados['error']}</b></font>")
         elif resultados.get('estado') == 'cancelado':
             self.log_browser.append(f"<font color='{self.color_advertencia}'><b>Proceso cancelado.</b></font>")
+        elif accion == 'mover':
+            self.log_browser.append(
+                f"<br><font color='{self.color_exito}'><b>Movimiento finalizado: "
+                f"{resultados.get('movidos', 0)} archivo(s) movido(s) a {resultados.get('carpeta', '')}</b></font>")
+            if resultados.get('no_encontradas'):
+                self.log_browser.append(
+                    f"<font color='{self.color_advertencia}'>Sin carpeta destino ({len(resultados['no_encontradas'])}): "
+                    f"{', '.join(resultados['no_encontradas'])}</font>")
+            if resultados.get('errores'):
+                self.log_browser.append(
+                    f"<font color='{self.color_error}'>Con error/ambigüedad ({len(resultados['errores'])}): "
+                    f"{', '.join(resultados['errores'])}</font>")
         else:
             self.log_browser.append(
                 f"<br><font color='{self.color_exito}'><b>Proceso finalizado: "

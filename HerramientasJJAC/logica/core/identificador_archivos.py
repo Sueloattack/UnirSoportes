@@ -11,8 +11,8 @@ PATRON_CARTA = re.compile(r"(?:[a-zA-Z0-9]+[_-])?([A-Z]+)[_-](\d+)[_-].*\.pdf", 
 SERIES_FACTURA = r"FECR|FCR|COEX|FERR|FERD"
 
 # Patrones compartidos (Respuesta)
-PATRON_RESPUESTA_VERIFICABLE = re.compile(rf"^({SERIES_FACTURA})[_\s]*(\d+)\.pdf$", re.IGNORECASE)
-PATRON_RESPUESTA_GLOSA_REP = re.compile(r"^GLOSA_REP\d*\.pdf$", re.IGNORECASE)
+PATRON_RESPUESTA_VERIFICABLE = re.compile(rf"^({SERIES_FACTURA})[_\s-]*(\d+)(?:\s+RESP(?:UESTA)?)?\.pdf$", re.IGNORECASE)
+PATRON_RESPUESTA_GLOSA_REP = re.compile(r"^GLOSA_REP[A-Z0-9_-]*\.pdf$", re.IGNORECASE)
 PATRON_RESPUESTA_GLOSA_NUEVO = re.compile(r"^resp_glosa\.pdf$", re.IGNORECASE)
 
 # Patrones específicos para Modo ADRES
