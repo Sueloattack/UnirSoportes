@@ -11,6 +11,7 @@ from PySide6.QtCore import QObject, Signal
 from api_gema import query_api_gema
 
 PATRON_SOLO_NUM = re.compile(r"^(\d+)\.pdf$", re.IGNORECASE)
+PATRON_FACTURA_CON_ADM = re.compile(r"^([A-Z]{2,6})[\s_-]*(\d+)[_-](\d+)\.pdf$", re.IGNORECASE)
 PATRON_SERIE_NUM = re.compile(r"^([A-Z]{2,6})[\s_-]*(\d+)\.pdf$", re.IGNORECASE)
 
 
@@ -109,6 +110,7 @@ class UnirFacturacionWorker(QObject):
 
         furips_por_adm: dict[str, str] = {}
         serie_num_archivos: list[tuple[str, str, str]] = []  # (serie, numero, ruta)
+        facturas_con_adm: list[tuple[str, str, str, str]] = []  # (serie, docn, adm_archivo, ruta)
 
         for fn in archivos_pdf:
             ruta = os.path.join(self.ruta_carpeta, fn)
@@ -116,25 +118,33 @@ class UnirFacturacionWorker(QObject):
             if m_num:
                 furips_por_adm[m_num.group(1)] = ruta
                 continue
+            m_fadm = PATRON_FACTURA_CON_ADM.match(fn)
+            if m_fadm:
+                facturas_con_adm.append((m_fadm.group(1).upper(), m_fadm.group(2), m_fadm.group(3), ruta))
+                continue
             m_sn = PATRON_SERIE_NUM.match(fn)
             if m_sn:
                 serie_num_archivos.append((m_sn.group(1).upper(), m_sn.group(2), ruta))
 
         # Separar Anexos (serie + admisión conocida) de Facturas (serie + número factura)
         anexos_por_adm: dict[str, str] = {}
-        facturas_candidatas: list[tuple[str, str, str]] = []
+        facturas_candidatas: list[tuple[str, str, str | None, str]] = []  # (serie, docn, adm_directa, ruta)
+
+        for serie, docn, adm_directa, ruta in facturas_con_adm:
+            if self._coincide_filtro(serie, docn):
+                facturas_candidatas.append((serie, docn, adm_directa, ruta))
 
         for serie, num, ruta in serie_num_archivos:
             if num in furips_por_adm:
                 anexos_por_adm[num] = ruta
             else:
                 if self._coincide_filtro(serie, num):
-                    facturas_candidatas.append((serie, num, ruta))
+                    facturas_candidatas.append((serie, num, None, ruta))
 
         if not facturas_candidatas:
             resultados["fallidos"].append({
                 "carpeta": "N/A",
-                "razon": f"No se encontraron archivos de factura (ej: FECR326541.pdf). FURIPS detectados: {len(furips_por_adm)}, Anexos: {len(anexos_por_adm)}."
+                "razon": f"No se encontraron archivos de factura (ej: FECR326541.pdf o fecr416063_1272691.pdf). FURIPS detectados: {len(furips_por_adm)}, Anexos: {len(anexos_por_adm)}."
             })
             self.proceso_finalizado.emit(resultados)
             return
@@ -153,8 +163,16 @@ class UnirFacturacionWorker(QObject):
         errores_preunion: dict[str, str] = {}
 
         try:
-            # 2. En paralelo: pre-unir (FURIPS + Anexos) y consultar FoxPro VTFACC{AA}
-            total_tareas_fase1 = len(furips_por_adm) + len(facturas_candidatas)
+            # 2. En paralelo: pre-unir (FURIPS + Anexos) y consultar FoxPro VTFACC{AA} solo si la factura no trae admisión
+            facturas_requieren_gema = []
+            for serie, docn, adm_directa, _ in facturas_candidatas:
+                clave = f"{serie}{docn}"
+                if adm_directa and (adm_directa in furips_por_adm or adm_directa in anexos_por_adm):
+                    pedidos_por_factura[clave] = {"pedido": adm_directa, "tabla": "nombre archivo"}
+                else:
+                    facturas_requieren_gema.append((serie, docn))
+
+            total_tareas_fase1 = len(furips_por_adm) + len(facturas_requieren_gema)
             completadas_fase1 = 0
 
             def tarea_preunir(adm: str) -> tuple[str, str, str | None, str | None]:
@@ -180,7 +198,7 @@ class UnirFacturacionWorker(QObject):
                 futuros = []
                 for adm in furips_por_adm:
                     futuros.append(executor.submit(tarea_preunir, adm))
-                for serie, docn, _ in facturas_candidatas:
+                for serie, docn in facturas_requieren_gema:
                     futuros.append(executor.submit(tarea_gema, serie, docn))
 
                 for fut in as_completed(futuros):
@@ -258,7 +276,7 @@ class UnirFacturacionWorker(QObject):
             with ThreadPoolExecutor(max_workers=self.max_hilos) as executor:
                 futuros_final = [
                     executor.submit(tarea_union_final, s, d, r)
-                    for s, d, r in facturas_candidatas
+                    for s, d, _, r in facturas_candidatas
                 ]
                 for fut in as_completed(futuros_final):
                     if self.esta_cancelado:
